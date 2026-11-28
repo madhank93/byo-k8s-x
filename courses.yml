@@ -59,7 +59,7 @@ entries:
 
   - slug: kube-proxy
     name: Build your own kube-proxy
-    status: planned
+    status: shipped
     tier: the node plane
     blurb: Services and EndpointSlices turned into a working data plane.
 

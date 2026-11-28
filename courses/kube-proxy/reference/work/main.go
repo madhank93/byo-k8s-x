@@ -74,8 +74,13 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	self, err := cs.CoreV1().Nodes().Get(ctx, node, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
 	p := &proxier{
 		node:      node,
+		podCIDR:   self.Spec.PodCIDR,
 		services:  factory.Core().V1().Services().Lister(),
 		slices:    factory.Discovery().V1().EndpointSlices().Lister(),
 		changed:   make(chan struct{}, 1),
@@ -116,6 +121,7 @@ func run() error {
 // changes costs one pass.
 type proxier struct {
 	node     string // the node this runs on: its hostname
+	podCIDR  string // the addresses of this node's pods
 	services listersv1.ServiceLister
 	slices   discoverylisters.EndpointSliceLister
 	changed  chan struct{}
@@ -192,7 +198,7 @@ func (p *proxier) sync() error {
 			checks[s.Spec.HealthCheckNodePort] = healthCheck{namespace: s.Namespace, name: s.Name, local: len(local)}
 		}
 		for _, sp := range s.Spec.Ports {
-			ports = append(ports, servicePort{node: p.node, svc: s, port: sp, endpoints: eps[sp.Name]})
+			ports = append(ports, servicePort{node: p.node, podCIDR: p.podCIDR, svc: s, port: sp, endpoints: eps[sp.Name]})
 		}
 	}
 	p.serveHealth(checks)
@@ -306,6 +312,7 @@ func (p *proxier) serveHealth(want map[int32]healthCheck) {
 // servicePort is one port of one Service: the unit a rule is written for.
 type servicePort struct {
 	node      string // this node's name, for the traffic policies
+	podCIDR   string // this node's pod addresses, which are never "outside"
 	svc       *corev1.Service
 	port      corev1.ServicePort
 	endpoints []endpoint
@@ -493,8 +500,14 @@ func build(ports []servicePort) ruleset {
 		}
 		if sp.externalLocal() {
 			// The client's address is kept, and the pod's reply still passes
-			// back through here because the pod is on this node.
-			add("chain", sp.externalChain(), "goto "+sp.localChain())
+			// back through here because the pod is on this node. A pod on this
+			// node is not outside the cluster, though, and the policy is not
+			// meant to strand it: its traffic may go to any endpoint.
+			body := "goto " + sp.localChain()
+			if sp.podCIDR != "" {
+				body = fmt.Sprintf("ip saddr %s goto %s\n\t\t%s", sp.podCIDR, sp.chain(), body)
+			}
+			add("chain", sp.externalChain(), body)
 		} else {
 			// Traffic from outside may come from anywhere, and its reply would
 			// go straight back from the pod's node, around this one. Marking

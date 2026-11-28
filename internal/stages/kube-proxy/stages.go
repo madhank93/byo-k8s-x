@@ -1280,7 +1280,9 @@ func verdict(a answers) string {
 
 // stageParity runs the program beside the real kube-proxy: each Service has
 // a twin the real one serves, the same in every way but the label, and every
-// way of reaching a Service must give the same answer through both.
+// way of reaching a Service must give the same answer through both. One way
+// in no earlier stage asks about: a pod on the proxy's node reaching a node
+// port whose externalTrafficPolicy is Local, with no endpoint on that node.
 func stageParity(ctx context.Context, env *kube.Env, bin string) error {
 	f := fixture{env}
 	defer f.done(ctx)
@@ -1327,6 +1329,15 @@ func stageParity(ctx context.Context, env *kube.Env, bin string) error {
 	if err != nil {
 		return err
 	}
+	local, err := pair("local", func(s *corev1.Service) {
+		s.Spec.Type = corev1.ServiceTypeNodePort
+		s.Spec.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyLocal
+		s.Spec.Selector = app
+		s.Spec.Ports[0].TargetPort = intstr.FromString("web")
+	})
+	if err != nil {
+		return err
+	}
 	p, stop, err := launch(ctx, env, bin)
 	if err != nil {
 		return err
@@ -1340,14 +1351,14 @@ func stageParity(ctx context.Context, env *kube.Env, bin string) error {
 		want func(answers) error
 	}
 	clusterIP := func(s *corev1.Service) (string, int32) { return s.Spec.ClusterIP, 80 }
+	nodePort := func(s *corev1.Service) (string, int32) { return nodeIP, s.Spec.Ports[0].NodePort }
 	for _, c := range []struct {
 		probe
 		t twin
 	}{
 		{probe{"the cluster IP, from a pod on " + proxyNode, "client", clusterIP, all("twin-a", "twin-b")}, twins},
-		{probe{"the node port on " + proxyNode + ", from a pod on " + remoteNode, "remote", func(s *corev1.Service) (string, int32) {
-			return nodeIP, s.Spec.Ports[0].NodePort
-		}, all("twin-a", "twin-b")}, twins},
+		{probe{"the node port on " + proxyNode + ", from a pod on " + remoteNode, "remote", nodePort, all("twin-a", "twin-b")}, twins},
+		{probe{"the node port on " + proxyNode + " of a Service with externalTrafficPolicy Local and no pod there, from a pod on " + proxyNode, "client", nodePort, all("twin-a", "twin-b")}, local},
 		{probe{"the cluster IP of a Service with no endpoints", "client", clusterIP, refused}, empty},
 	} {
 		got := map[string]string{}
