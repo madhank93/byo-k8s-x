@@ -396,6 +396,15 @@ func endpoint(ip string, ready bool) discoveryv1.Endpoint {
 	return discoveryv1.Endpoint{Addresses: []string{ip}, Conditions: discoveryv1.EndpointConditions{Ready: &ready}}
 }
 
+// terminating is an endpoint whose pod is shutting down: never ready, and
+// still serving or not.
+func terminating(ip string, serving bool) discoveryv1.Endpoint {
+	no, yes := false, true
+	return discoveryv1.Endpoint{Addresses: []string{ip}, Conditions: discoveryv1.EndpointConditions{
+		Ready: &no, Serving: &serving, Terminating: &yes,
+	}}
+}
+
 // nodeIP is a node's InternalIP.
 func (f fixture) nodeIP(ctx context.Context, name string) (string, error) {
 	n, err := f.env.Client.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
@@ -488,7 +497,7 @@ func (f fixture) udp(ctx context.Context, from, host string, port int32, n, spor
 	if sport != 0 {
 		src = fmt.Sprintf("-p %d ", sport)
 	}
-	script := fmt.Sprintf(`for i in $(seq %d); do r=$(echo x | nc -u -w1 %s%s %d 2>&1); [ -n "$r" ] && echo "$r" || echo FAIL; done`, n, src, host, port)
+	script := fmt.Sprintf(`for i in $(seq %d); do r=$(echo x | nc -u -w1 %s%s %d 2>&1); case "$r" in ""|nc:*) echo "$r"; echo FAIL;; *) echo "$r";; esac; done`, n, src, host, port)
 	return f.tally(ctx, from, script, n)
 }
 
