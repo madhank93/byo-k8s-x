@@ -43,6 +43,15 @@ app conflist --cache DIR ADD|CHECK|DEL FILE
 A plugin's error is on its stdout and in its exit code; pass both on.
 </details>
 
+<details><summary>Approach</summary>
+
+Keep one loop for all three commands: build each plugin's config (its entry,
+the list's `name` and `cniVersion`, the cached result as `prevResult`), run
+it, and feed its stdout to the next. ADD writes the final result to
+`DIR/<name>-<containerid>-<ifname>`; CHECK and DEL read it back, and DEL walks
+the plugins backwards.
+</details>
+
 ## Further reading
 
 - [CNI spec: network configuration lists](https://www.cni.dev/docs/spec/#network-configuration-lists)

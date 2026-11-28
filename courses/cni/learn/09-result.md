@@ -30,6 +30,14 @@ describe what is actually there.
 - `link.Attrs().HardwareAddr.String()`.
 - `json.RawMessage` passes `dns` through untouched.
 
+## Hints
+
+<details><summary>Nudge</summary>
+
+Read the MACs back from the links after they exist rather than from the
+request: the kernel picks them when the veth is created.
+</details>
+
 ## Further reading
 
 - [CNI spec: ADD success](https://www.cni.dev/docs/spec/#add-success)

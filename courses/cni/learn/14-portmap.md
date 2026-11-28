@@ -43,6 +43,22 @@ and the runtime still see the container's network.
 - `exec.Command("nft", "-f", "-")` with a script on stdin — or
   `github.com/google/nftables`.
 
+## Hints
+
+<details><summary>Nudge</summary>
+
+A rule in `prerouting` alone works from another node and fails from the
+node itself; the `output` hook needs the same rule.
+</details>
+
+<details><summary>Approach</summary>
+
+Build one nft script: the table and both chains (adding them again is
+harmless), then per mapping and per chain
+`fib daddr type local tcp dport HOST dnat to IP:PORT`. Run it with
+`nft -f -`, then print `prevResult` unchanged.
+</details>
+
 ## Further reading
 
 - [The portmap plugin](https://www.cni.dev/plugins/current/meta/portmap/)

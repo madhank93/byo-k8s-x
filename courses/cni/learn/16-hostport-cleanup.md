@@ -26,6 +26,14 @@ fail when there is nothing to delete, or when it runs twice.
 
 - `nft -j` prints JSON: `{"nftables":[{"rule":{"chain":…,"handle":…,"comment":…}}]}`.
 
+## Hints
+
+<details><summary>Nudge</summary>
+
+Put `comment "<container id>"` on every rule at ADD time. On DEL, a missing
+table means there is nothing to remove: return success.
+</details>
+
 ## Further reading
 
 - [nftables: simple rule management](https://wiki.nftables.org/wiki-nftables/index.php/Simple_rule_management)

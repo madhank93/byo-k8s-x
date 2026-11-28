@@ -26,6 +26,14 @@ directly reachable. Every ADD repeats the routes, so replace rather than add.
 
 - `netlink.RouteReplace(&netlink.Route{Dst: subnet, Gw: via})`.
 
+## Hints
+
+<details><summary>Nudge</summary>
+
+`netlink.RouteReplace` on the node's own handle (not the container's) makes
+the route idempotent; `RouteAdd` fails the second ADD with `file exists`.
+</details>
+
 ## Further reading
 
 - [flannel backends: host-gw](https://github.com/flannel-io/flannel/blob/master/Documentation/backends.md#host-gw)

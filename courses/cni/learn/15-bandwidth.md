@@ -32,6 +32,15 @@ no way to know which interface to shape: that is an error.
 
 - `exec.Command("tc", …)`, or `netlink.QdiscReplace(&netlink.Tbf{…})`.
 
+## Hints
+
+<details><summary>Nudge</summary>
+
+The host end is the interface in `prevResult.interfaces` without a
+`sandbox`. `tbf` wants the burst in bytes and refuses one smaller than an
+MTU-sized packet, so divide by 8 and keep a floor.
+</details>
+
 ## Further reading
 
 - [The bandwidth plugin](https://www.cni.dev/plugins/current/meta/bandwidth/)

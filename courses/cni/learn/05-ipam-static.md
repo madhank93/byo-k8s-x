@@ -36,6 +36,14 @@ fail ADD with nothing left behind.
 - `net.ParseCIDR` to validate; `netlink.ParseAddr` to apply.
 - `h.AddrAdd(link, addr)` on the handle inside the namespace.
 
+## Hints
+
+<details><summary>Nudge</summary>
+
+Parse every address and gateway first, and return error 7 before the first
+`LinkAdd`. A failure after that has to undo what it built.
+</details>
+
 ## Further reading
 
 - [CNI spec: IP allocation](https://www.cni.dev/docs/spec/#ip-allocation)

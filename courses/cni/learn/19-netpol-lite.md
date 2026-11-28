@@ -45,6 +45,23 @@ peers.
 - `nft -f -`: `add` of a table, chain, set or map is idempotent; `flush chain`
   then `add rule` keeps a chain's rules from piling up.
 
+## Hints
+
+<details><summary>Nudge</summary>
+
+Without `ct state established,related accept` first, a reply from another
+namespace is dropped and every connection out of a policed container hangs.
+</details>
+
+<details><summary>Approach</summary>
+
+On ADD, in one script: add the table, `owners` map and `isolate` chain,
+flush and refill `isolate`, add the namespace's set and chain, then add the
+address to the set and `address : jump ns-<namespace>` to `owners`. Delete
+any old `owners` entry for the address first: a map holds one per key. DEL
+removes both elements and ignores errors, since it may run twice.
+</details>
+
 ## Further reading
 
 - [Network policies](https://kubernetes.io/docs/concepts/services-networking/network-policies/)

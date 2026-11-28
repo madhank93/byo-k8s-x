@@ -34,6 +34,22 @@ the probe traffic here is small enough not to care.
 - `netlink.Vxlan{VxlanId: vni, Port: port}`.
 - `netlink.NeighAppend(&netlink.Neigh{Family: syscall.AF_BRIDGE, Flags: netlink.NTF_SELF, IP: via, HardwareAddr: zero mac})`.
 
+## Hints
+
+<details><summary>Nudge</summary>
+
+Every step must survive a second ADD: ignore `EEXIST` from `LinkAdd`,
+`AddrAdd` and `NeighAppend`, and replace routes.
+</details>
+
+<details><summary>Approach</summary>
+
+Create the device with its VNI and port, add its address, bring it up. Then
+per peer: append an all-zeros MAC fdb entry with `dst` the peer's node
+address (`AF_BRIDGE`, `NTF_SELF`, permanent), and route the peer's subnet
+through its vtep on that device.
+</details>
+
 ## Further reading
 
 - [RFC 7348: VXLAN](https://datatracker.ietf.org/doc/html/rfc7348)

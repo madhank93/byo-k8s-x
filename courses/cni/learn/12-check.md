@@ -24,6 +24,15 @@ node — a careless script, another agent — has broken a running pod.
 - `h.AddrList(link, netlink.FAMILY_V4)`, `h.RouteList(link, netlink.FAMILY_V4)`.
 - A default route's `Dst` may be `nil` or `0.0.0.0/0`, depending on version.
 
+## Hints
+
+<details><summary>Nudge</summary>
+
+Compare addresses as `net.IPNet` strings and routes by destination, treating
+a `nil` `Dst` as `0.0.0.0/0`, so formatting differences are not reported as
+drift.
+</details>
+
 ## Further reading
 
 - [CNI spec: CHECK](https://www.cni.dev/docs/spec/#check-check-containers-networking-is-as-expected)
