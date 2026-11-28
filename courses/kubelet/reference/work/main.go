@@ -8,8 +8,15 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/md5"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -18,7 +25,9 @@ import (
 	"io/fs"
 	"maps"
 	"math"
+	"math/big"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -30,6 +39,7 @@ import (
 	"syscall"
 	"time"
 
+	authenticationv1 "k8s.io/api/authentication/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -38,12 +48,15 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/clientcmd"
+	"sigs.k8s.io/yaml"
 
 	"github.com/containerd/containerd/v2/client"
+	"github.com/containerd/containerd/v2/core/containers"
 	"github.com/containerd/containerd/v2/pkg/cio"
 	"github.com/containerd/containerd/v2/pkg/oci"
 	"github.com/containerd/errdefs"
@@ -66,12 +79,15 @@ type kubelet struct {
 	ctr    *client.Client
 	root   string
 	ip     string
+	port   int
 	// capacity is what the node reports it has.
 	capacity corev1.ResourceList
 	pods     cache.Store
 
 	mu      sync.Mutex
 	workers map[types.UID]bool
+	// static is the pods read from manifest files, by UID.
+	static map[types.UID]*corev1.Pod
 	// readySince is when Ready last changed: a heartbeat refreshes
 	// lastHeartbeatTime, never lastTransitionTime.
 	readySince metav1.Time
@@ -83,8 +99,8 @@ func run() error {
 	taints := flag.String("register-with-taints", "", "taints to register the Node with, K=V:EFFECT,…")
 	root := flag.String("root-dir", "/var/lib/kubelet", "where the kubelet keeps pod logs and volumes")
 	ns := flag.String("containerd-namespace", "", "the containerd namespace pods run in, never k8s.io: the CRI owns that one")
-	flag.String("pod-manifest-path", "", "a directory of static pod manifests")
-	flag.Int("port", 10250, "the port the kubelet serves its API on")
+	manifests := flag.String("pod-manifest-path", "", "a directory of static pod manifests")
+	port := flag.Int("port", 10250, "the port the kubelet serves its API on")
 	flag.Parse()
 	if *name == "" {
 		return fmt.Errorf("--hostname-override is required")
@@ -106,7 +122,7 @@ func run() error {
 		return err
 	}
 	defer ctr.Close()
-	k := &kubelet{cs: cs, name: *name, ctr: ctr, root: *root, workers: map[types.UID]bool{}}
+	k := &kubelet{cs: cs, name: *name, ctr: ctr, root: *root, port: *port, workers: map[types.UID]bool{}, static: map[types.UID]*corev1.Pod{}}
 	if k.taints, err = parseTaints(*taints); err != nil {
 		return err
 	}
@@ -134,6 +150,12 @@ func run() error {
 	k.every(ctx, 10*time.Second, k.postStatus)
 	k.every(ctx, 10*time.Second, k.renewLease)
 	k.watchPods(ctx)
+	if err := k.serve(ctx); err != nil {
+		return err
+	}
+	if *manifests != "" {
+		k.every(ctx, 2*time.Second, func(context.Context) error { return k.loadManifests(*manifests) })
+	}
 	k.every(ctx, time.Second, k.housekeeping)
 	<-ctx.Done()
 	return nil
@@ -184,6 +206,7 @@ func (k *kubelet) postStatus(ctx context.Context) error {
 			{Type: corev1.NodeInternalIP, Address: m.ip},
 			{Type: corev1.NodeHostName, Address: k.name},
 		},
+		DaemonEndpoints: corev1.NodeDaemonEndpoints{KubeletEndpoint: corev1.DaemonEndpoint{Port: int32(k.port)}},
 		NodeInfo: corev1.NodeSystemInfo{
 			MachineID:       m.machineID,
 			KernelVersion:   m.kernel,
@@ -356,41 +379,114 @@ func (k *kubelet) watchPods(ctx context.Context) {
 	cache.WaitForCacheSync(ctx.Done(), inf.HasSynced)
 }
 
-// housekeeping starts a worker for every pod that has none.
+// housekeeping starts a worker for every pod that has none, and keeps each
+// static pod's mirror pod in place.
 func (k *kubelet) housekeeping(ctx context.Context) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	for _, obj := range k.pods.List() {
 		p := obj.(*corev1.Pod)
-		if !k.workers[p.UID] {
-			k.workers[p.UID] = true
-			w := &worker{uid: p.UID, key: cache.MetaObjectToName(p).String(), waiting: map[string]*corev1.ContainerStateWaiting{}}
-			go k.podWorker(ctx, w)
+		if uid, ok := p.Annotations[mirrorAnnotation]; ok {
+			if _, live := k.static[types.UID(uid)]; !live || p.DeletionTimestamp != nil {
+				k.deleteNow(ctx, p)
+			}
+			continue
+		}
+		k.startWorker(ctx, p.UID, cache.MetaObjectToName(p).String(), false)
+	}
+	for uid, sp := range k.static {
+		key := cache.MetaObjectToName(sp).String()
+		k.startWorker(ctx, uid, key, true)
+		if k.mirror(key, uid) == nil {
+			if _, exists, _ := k.pods.GetByKey(key); !exists {
+				if err := k.createMirror(ctx, sp); err != nil {
+					fmt.Fprintf(os.Stderr, "error: create mirror pod %s: %v\n", key, err)
+				}
+			}
+		}
+	}
+	return k.removeOrphans(ctx)
+}
+
+// removeOrphans deletes containers whose pod has no worker: pods deleted
+// while the kubelet was not running. Every live pod got a worker above.
+func (k *kubelet) removeOrphans(ctx context.Context) error {
+	cs, err := k.ctr.Containers(ctx)
+	if err != nil {
+		return err
+	}
+	for _, c := range cs {
+		labels, err := c.Labels(ctx)
+		if err != nil || k.workers[types.UID(labels[labelPodUID])] {
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "removing container %s of pod %s, which no longer exists\n", c.ID(), labels[labelPodUID])
+		if task, err := c.Task(ctx, nil); err == nil {
+			task.Delete(ctx, client.WithProcessKill)
+		}
+		if err := c.Delete(ctx, client.WithSnapshotCleanup); err != nil {
+			fmt.Fprintf(os.Stderr, "error: remove container %s: %v\n", c.ID(), err)
 		}
 	}
 	return nil
+}
+
+func (k *kubelet) startWorker(ctx context.Context, uid types.UID, key string, static bool) {
+	if k.workers[uid] {
+		return
+	}
+	k.workers[uid] = true
+	w := &worker{uid: uid, key: key, static: static, waiting: map[string]*corev1.ContainerStateWaiting{}, tokens: map[string]token{}, probes: map[string]*probeState{}}
+	go k.podWorker(ctx, w)
+}
+
+// deleteNow removes a pod from the API server with no grace period.
+func (k *kubelet) deleteNow(ctx context.Context, p *corev1.Pod) {
+	err := k.cs.CoreV1().Pods(p.Namespace).Delete(ctx, p.Name, metav1.DeleteOptions{
+		GracePeriodSeconds: ptr(int64(0)),
+		Preconditions:      metav1.NewUIDPreconditions(string(p.UID)),
+	})
+	if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+		fmt.Fprintf(os.Stderr, "error: delete pod %s/%s: %v\n", p.Namespace, p.Name, err)
+	}
 }
 
 // worker is one pod's goroutine and what it remembers between syncs.
 type worker struct {
 	uid types.UID
 	key string
+	// static is a pod from a manifest file; its status goes to its mirror.
+	static bool
+	last   *corev1.Pod
 	// waiting says why a container that should be running is not.
 	waiting map[string]*corev1.ContainerStateWaiting
 	// paths is where this sync set up the pod's volumes, or volErr why not.
 	paths  map[string]string
 	volErr error
+	// tokens are the service account tokens issued for the pod, by path.
+	tokens map[string]token
+	// probes are each running container's probe results, by container ID.
+	probes map[string]*probeState
+}
+
+type token struct {
+	value     string
+	refreshAt time.Time
 }
 
 // podWorker syncs one pod every second for as long as it exists.
 func (k *kubelet) podWorker(ctx context.Context, w *worker) {
 	for ctx.Err() == nil {
-		obj, ok, _ := k.pods.GetByKey(w.key)
-		if !ok || obj.(*corev1.Pod).UID != w.uid {
+		p, ok := k.getPod(w)
+		if !ok {
+			if w.static && w.last != nil {
+				k.stopStatic(ctx, w.last)
+			}
 			k.removePod(ctx, w)
 			return
 		}
-		if err := k.syncPod(ctx, w, obj.(*corev1.Pod)); err != nil && ctx.Err() == nil {
+		w.last = p
+		if err := k.syncPod(ctx, w, p); err != nil && ctx.Err() == nil {
 			fmt.Fprintf(os.Stderr, "error: sync pod %s: %v\n", w.key, err)
 		}
 		select {
@@ -409,13 +505,23 @@ func (k *kubelet) syncPod(ctx context.Context, w *worker, p *corev1.Pod) error {
 	if terminal(p.Status.Phase) {
 		return nil
 	}
+	if p.Status.StartTime == nil {
+		if reason, msg := k.admit(p); reason != "" {
+			s := *p.Status.DeepCopy()
+			s.Phase, s.Reason, s.Message = corev1.PodFailed, reason, msg
+			return k.writeStatus(ctx, p, s)
+		}
+	}
+	if msg := k.overLimit(p); msg != "" {
+		return k.evict(ctx, w, p, msg)
+	}
 	states, err := k.podContainers(ctx, p.UID)
 	if err != nil {
 		return err
 	}
 	// Volumes are set up on every sync, so ConfigMap and Secret files
 	// follow their objects.
-	w.paths, w.volErr = k.volumes(ctx, p)
+	w.paths, w.volErr = k.volumes(ctx, w, p)
 	initialized, failed := initDone(p, states)
 	if !initialized && !failed {
 		// Init containers run one at a time: the first not yet done.
@@ -430,7 +536,11 @@ func (k *kubelet) syncPod(ctx context.Context, w *worker, p *corev1.Pod) error {
 	}
 	if initialized {
 		for i := range p.Spec.Containers {
-			k.ensure(ctx, w, p, &p.Spec.Containers[i], states[p.Spec.Containers[i].Name], p.Spec.RestartPolicy)
+			c := &p.Spec.Containers[i]
+			if st := states[c.Name]; st != nil && st.running {
+				k.probe(ctx, w, p, c, st)
+			}
+			k.ensure(ctx, w, p, c, states[c.Name], p.Spec.RestartPolicy)
 		}
 	}
 	if states, err = k.podContainers(ctx, p.UID); err != nil {
@@ -500,7 +610,7 @@ func (k *kubelet) terminate(ctx context.Context, p *corev1.Pod) error {
 	if p.DeletionGracePeriodSeconds != nil {
 		grace = *p.DeletionGracePeriodSeconds
 	}
-	if err := k.stopContainers(ctx, p.UID, time.Duration(grace)*time.Second); err != nil {
+	if err := k.stopContainers(ctx, p, time.Duration(grace)*time.Second); err != nil {
 		return err
 	}
 	err := k.cs.CoreV1().Pods(p.Namespace).Delete(ctx, p.Name, metav1.DeleteOptions{
@@ -513,10 +623,10 @@ func (k *kubelet) terminate(ctx context.Context, p *corev1.Pod) error {
 	return err
 }
 
-// stopContainers sends every running container of pod uid SIGTERM, and
-// SIGKILL to any still running when grace is up.
-func (k *kubelet) stopContainers(ctx context.Context, uid types.UID, grace time.Duration) error {
-	cs, err := k.ctr.Containers(ctx, fmt.Sprintf("labels.%q==%s", labelPodUID, uid))
+// stopContainers runs each running container's preStop hook, then sends
+// it SIGTERM, and SIGKILL to any still running when grace is up.
+func (k *kubelet) stopContainers(ctx context.Context, p *corev1.Pod, grace time.Duration) error {
+	cs, err := k.ctr.Containers(ctx, fmt.Sprintf("labels.%q==%s", labelPodUID, p.UID))
 	if err != nil {
 		return err
 	}
@@ -531,9 +641,15 @@ func (k *kubelet) stopContainers(ctx context.Context, uid types.UID, grace time.
 		if err != nil {
 			return err
 		}
+		hook := preStop(ctx, p, c)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			if st, err := task.Status(ctx); err == nil && st.Status == client.Running && hook != nil {
+				if _, err := k.execIn(ctx, c.ID(), hook.Command, time.Until(deadline)); err != nil {
+					fmt.Fprintf(os.Stderr, "error: preStop hook of container %s: %v\n", c.ID(), err)
+				}
+			}
 			errs[i] = stopTask(ctx, task, deadline)
 		}()
 	}
@@ -632,6 +748,7 @@ const (
 	labelStartedAt    = "byok8s.dev/started-at"
 	labelFinishedAt   = "byok8s.dev/finished-at"
 	labelExitCode     = "byok8s.dev/exit-code"
+	labelOOMKilled    = "byok8s.dev/oom-killed"
 )
 
 // ctrState is what one containerd container says about a run of a pod's
@@ -644,6 +761,7 @@ type ctrState struct {
 	imageID           string
 	running           bool
 	exitCode          int32
+	oomKilled         bool
 	started, finished time.Time
 }
 
@@ -697,6 +815,7 @@ func (k *kubelet) inspect(ctx context.Context, c client.Container, labels map[st
 		n, _ := strconv.Atoi(code)
 		st.exitCode = int32(n)
 		st.finished, _ = time.Parse(time.RFC3339Nano, labels[labelFinishedAt])
+		st.oomKilled = labels[labelOOMKilled] == "true"
 		return st, nil
 	}
 	task, err := c.Task(ctx, nil)
@@ -717,9 +836,12 @@ func (k *kubelet) inspect(ctx context.Context, c client.Container, labels map[st
 		return st, nil
 	}
 	st.exitCode, st.finished = int32(status.ExitStatus), status.ExitTime
+	// The cgroup goes with the task, so read its OOM count first.
+	st.oomKilled = oomKilled(ctx, c)
 	if _, err := c.SetLabels(ctx, map[string]string{
 		labelExitCode:   strconv.Itoa(int(status.ExitStatus)),
 		labelFinishedAt: status.ExitTime.Format(time.RFC3339Nano),
+		labelOOMKilled:  strconv.FormatBool(st.oomKilled),
 	}); err != nil {
 		return nil, err
 	}
@@ -755,6 +877,7 @@ func (k *kubelet) startContainer(ctx context.Context, p *corev1.Pod, c *corev1.C
 		oci.WithProcessArgs(argv(cfg.Config.Entrypoint, cfg.Config.Cmd, expandAll(c.Command, vars), expandAll(c.Args, vars))...),
 		oci.WithEnv(env),
 		oci.WithMounts(ms),
+		withResources(c.Resources),
 		oci.WithHostNamespace(specs.NetworkNamespace),
 		oci.WithHostHostsFile,
 		oci.WithHostResolvconf,
@@ -786,7 +909,38 @@ func (k *kubelet) startContainer(ctx context.Context, p *corev1.Pod, c *corev1.C
 	if _, err := ctr.SetLabels(ctx, map[string]string{labelStartedAt: time.Now().Format(time.RFC3339Nano)}); err != nil {
 		return err
 	}
-	return task.Start(ctx)
+	if err := task.Start(ctx); err != nil {
+		return err
+	}
+	// postStart runs once the process has started; until it returns, the
+	// container is not counted as running. A failed hook kills it.
+	if h := c.Lifecycle; h != nil && h.PostStart != nil && h.PostStart.Exec != nil {
+		code, err := k.execIn(ctx, id, h.PostStart.Exec.Command, 30*time.Second)
+		if err != nil || code != 0 {
+			fmt.Fprintf(os.Stderr, "postStart hook of container %s failed (code %d, %v); killing it\n", id, code, err)
+			grace := int64(30)
+			if p.Spec.TerminationGracePeriodSeconds != nil {
+				grace = *p.Spec.TerminationGracePeriodSeconds
+			}
+			return stopTask(ctx, task, time.Now().Add(time.Duration(grace)*time.Second))
+		}
+	}
+	return nil
+}
+
+// preStop is the exec preStop hook of the spec container c runs, if any.
+// ponytail: exec hooks only; httpGet hooks need the probe's HTTP client.
+func preStop(ctx context.Context, p *corev1.Pod, c client.Container) *corev1.ExecAction {
+	labels, err := c.Labels(ctx)
+	if err != nil {
+		return nil
+	}
+	for _, sc := range p.Spec.Containers {
+		if sc.Name == labels[labelContainer] && sc.Lifecycle != nil && sc.Lifecycle.PreStop != nil {
+			return sc.Lifecycle.PreStop.Exec
+		}
+	}
+	return nil
 }
 
 // podStatus is p's status as its containers' states make it.
@@ -808,7 +962,17 @@ func (k *kubelet) podStatus(p *corev1.Pod, states map[string]*ctrState, w *worke
 		if !initialized {
 			waiting = &corev1.ContainerStateWaiting{Reason: "PodInitializing"}
 		}
-		s.ContainerStatuses = append(s.ContainerStatuses, containerStatus(c, states[c.Name], waiting))
+		cs := containerStatus(c, states[c.Name], waiting)
+		if st := states[c.Name]; st != nil && st.running {
+			ps := w.probes[st.id]
+			if c.StartupProbe != nil && (ps == nil || !ps.started) {
+				cs.Started, cs.Ready = ptr(false), false
+			}
+			if c.ReadinessProbe != nil && (ps == nil || !ps.ready) {
+				cs.Ready = false
+			}
+		}
+		s.ContainerStatuses = append(s.ContainerStatuses, cs)
 	}
 	switch {
 	case failed:
@@ -860,7 +1024,10 @@ func containerStatus(c corev1.Container, st *ctrState, waiting *corev1.Container
 
 func terminated(st *ctrState) *corev1.ContainerStateTerminated {
 	reason := "Completed"
-	if st.exitCode != 0 {
+	switch {
+	case st.oomKilled:
+		reason = "OOMKilled"
+	case st.exitCode != 0:
 		reason = "Error"
 	}
 	return &corev1.ContainerStateTerminated{
@@ -930,6 +1097,12 @@ func stamp(t time.Time) metav1.Time { return metav1.NewTime(t.Truncate(time.Seco
 
 // writeStatus writes s as p's status, unless it already is.
 func (k *kubelet) writeStatus(ctx context.Context, p *corev1.Pod, s corev1.PodStatus) error {
+	if uid, ok := p.Annotations[mirrorAnnotation]; ok {
+		// A static pod's status lives on its mirror pod, once there is one.
+		if p = k.mirror(cache.MetaObjectToName(p).String(), types.UID(uid)); p == nil {
+			return nil
+		}
+	}
 	if equality.Semantic.DeepEqual(p.Status, s) {
 		return nil
 	}
@@ -1179,7 +1352,7 @@ func (k *kubelet) podDir(uid types.UID) string {
 }
 
 // volumes makes p's volumes on the node and returns where each one is.
-func (k *kubelet) volumes(ctx context.Context, p *corev1.Pod) (map[string]string, error) {
+func (k *kubelet) volumes(ctx context.Context, w *worker, p *corev1.Pod) (map[string]string, error) {
 	paths := map[string]string{}
 	for _, v := range p.Spec.Volumes {
 		switch {
@@ -1215,6 +1388,28 @@ func (k *kubelet) volumes(ctx context.Context, p *corev1.Pod) (map[string]string
 				}
 			}
 			files, err := k.secretFiles(ctx, p.Namespace, v.Secret)
+			if err != nil {
+				return nil, volumeError{fmt.Errorf("volume %s: %w", v.Name, err)}
+			}
+			if err := writeFiles(dir, files); err != nil {
+				return nil, err
+			}
+			paths[v.Name] = dir
+		case v.Projected != nil, v.DownwardAPI != nil:
+			dir := filepath.Join(k.podDir(p.UID), "volumes", "kubernetes.io~projected", v.Name)
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return nil, err
+			}
+			if !mounted(dir) {
+				if err := syscall.Mount("tmpfs", dir, "tmpfs", 0, ""); err != nil {
+					return nil, fmt.Errorf("mount tmpfs for volume %s: %w", v.Name, err)
+				}
+			}
+			src := v.Projected
+			if v.DownwardAPI != nil {
+				src = &corev1.ProjectedVolumeSource{DefaultMode: v.DownwardAPI.DefaultMode, Sources: []corev1.VolumeProjection{{DownwardAPI: &corev1.DownwardAPIProjection{Items: v.DownwardAPI.Items}}}}
+			}
+			files, err := k.projectedFiles(ctx, w, p, v.Name, src)
 			if err != nil {
 				return nil, volumeError{fmt.Errorf("volume %s: %w", v.Name, err)}
 			}
@@ -1382,4 +1577,589 @@ func writeFiles(dir string, files map[string]file) error {
 		}
 		return nil
 	})
+}
+
+// projectedFiles gathers a projected volume's sources into one set of files.
+func (k *kubelet) projectedFiles(ctx context.Context, w *worker, p *corev1.Pod, volume string, src *corev1.ProjectedVolumeSource) (map[string]file, error) {
+	mode := os.FileMode(0o644)
+	if src.DefaultMode != nil {
+		mode = os.FileMode(*src.DefaultMode)
+	}
+	out := map[string]file{}
+	for _, s := range src.Sources {
+		var files map[string]file
+		var err error
+		switch {
+		case s.ServiceAccountToken != nil:
+			var t string
+			t, err = k.token(ctx, w, p, volume, s.ServiceAccountToken)
+			files = map[string]file{s.ServiceAccountToken.Path: {[]byte(t), mode}}
+		case s.ConfigMap != nil:
+			files, err = k.configMapFiles(ctx, p.Namespace, &corev1.ConfigMapVolumeSource{LocalObjectReference: s.ConfigMap.LocalObjectReference, Items: s.ConfigMap.Items, Optional: s.ConfigMap.Optional, DefaultMode: ptr(int32(mode))})
+		case s.Secret != nil:
+			files, err = k.secretFiles(ctx, p.Namespace, &corev1.SecretVolumeSource{SecretName: s.Secret.Name, Items: s.Secret.Items, Optional: s.Secret.Optional, DefaultMode: ptr(int32(mode))})
+		case s.DownwardAPI != nil:
+			files = map[string]file{}
+			for _, it := range s.DownwardAPI.Items {
+				if it.FieldRef == nil {
+					continue
+				}
+				v, ferr := k.podField(p, it.FieldRef.FieldPath)
+				if ferr != nil {
+					return nil, ferr
+				}
+				m := mode
+				if it.Mode != nil {
+					m = os.FileMode(*it.Mode)
+				}
+				files[it.Path] = file{[]byte(v), m}
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(out, files)
+	}
+	return out, nil
+}
+
+// token is a service account token for the pod, bound to it so it dies
+// with the pod, requested again once 80% of its life is gone.
+func (k *kubelet) token(ctx context.Context, w *worker, p *corev1.Pod, volume string, src *corev1.ServiceAccountTokenProjection) (string, error) {
+	key := volume + "/" + src.Path
+	if t, ok := w.tokens[key]; ok && time.Now().Before(t.refreshAt) {
+		return t.value, nil
+	}
+	expiry := int64(3600)
+	if src.ExpirationSeconds != nil {
+		expiry = *src.ExpirationSeconds
+	}
+	req := &authenticationv1.TokenRequest{Spec: authenticationv1.TokenRequestSpec{
+		ExpirationSeconds: &expiry,
+		BoundObjectRef:    &authenticationv1.BoundObjectReference{Kind: "Pod", APIVersion: "v1", Name: p.Name, UID: p.UID},
+	}}
+	if src.Audience != "" {
+		req.Spec.Audiences = []string{src.Audience}
+	}
+	sa := p.Spec.ServiceAccountName
+	if sa == "" {
+		sa = "default"
+	}
+	got, err := k.cs.CoreV1().ServiceAccounts(p.Namespace).CreateToken(ctx, sa, req, metav1.CreateOptions{})
+	if err != nil {
+		return "", err
+	}
+	life := got.Status.ExpirationTimestamp.Sub(time.Now())
+	w.tokens[key] = token{got.Status.Token, time.Now().Add(life * 8 / 10)}
+	return got.Status.Token, nil
+}
+
+// admit checks that p's requests fit in what the node has left after the
+// pods it already runs, and names the resource that does not.
+func (k *kubelet) admit(p *corev1.Pod) (reason, message string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	used := corev1.ResourceList{}
+	for _, obj := range k.pods.List() {
+		q := obj.(*corev1.Pod)
+		if q.UID != p.UID && q.Status.StartTime != nil && !terminal(q.Status.Phase) {
+			addRequests(used, q)
+		}
+	}
+	want := corev1.ResourceList{}
+	addRequests(want, p)
+	for _, r := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory} {
+		total := used[r].DeepCopy()
+		total.Add(want[r])
+		if capacity := k.capacity[r]; total.Cmp(capacity) > 0 {
+			return "OutOf" + string(r), fmt.Sprintf("Pod was rejected: Node didn't have enough resource: %s, requested: %s, used: %s, capacity: %s",
+				r, want.Name(r, resource.DecimalSI), used.Name(r, resource.DecimalSI), capacity.String())
+		}
+	}
+	return "", ""
+}
+
+func addRequests(sum corev1.ResourceList, p *corev1.Pod) {
+	for _, c := range p.Spec.Containers {
+		for r, q := range c.Resources.Requests {
+			total := sum[r].DeepCopy()
+			total.Add(q)
+			sum[r] = total
+		}
+	}
+}
+
+// withResources turns a container's resources into its cgroup: a memory
+// limit, a CFS quota for the CPU limit, and shares for the CPU request.
+func withResources(r corev1.ResourceRequirements) oci.SpecOpts {
+	return func(ctx context.Context, cl oci.Client, c *containers.Container, s *oci.Spec) error {
+		if q, ok := r.Limits[corev1.ResourceMemory]; ok {
+			// Memory plus swap equal to the limit: no swap, as the kubelet runs pods.
+			if err := oci.WithMemoryLimit(uint64(q.Value()))(ctx, cl, c, s); err != nil {
+				return err
+			}
+			if err := oci.WithMemorySwap(q.Value())(ctx, cl, c, s); err != nil {
+				return err
+			}
+		}
+		if q, ok := r.Limits[corev1.ResourceCPU]; ok {
+			const period = 100000
+			if err := oci.WithCPUCFS(q.MilliValue()*period/1000, period)(ctx, cl, c, s); err != nil {
+				return err
+			}
+		}
+		if q, ok := r.Requests[corev1.ResourceCPU]; ok {
+			return oci.WithCPUShares(uint64(max(q.MilliValue()*1024/1000, 2)))(ctx, cl, c, s)
+		}
+		return nil
+	}
+}
+
+// oomKilled reports whether the kernel's OOM killer struck in c's cgroup.
+func oomKilled(ctx context.Context, c client.Container) bool {
+	spec, err := c.Spec(ctx)
+	if err != nil || spec.Linux == nil {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join("/sys/fs/cgroup", spec.Linux.CgroupsPath, "memory.events"))
+	if err != nil {
+		return false
+	}
+	var n int
+	for _, l := range strings.Split(string(data), "\n") {
+		if _, err := fmt.Sscanf(l, "oom_kill %d", &n); err == nil && n > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// probeState is one run of a container as its probes have found it.
+type probeState struct {
+	started, ready bool
+	// fails and successes count consecutive results, by probe kind.
+	fails, successes map[string]int32
+	last             map[string]time.Time
+}
+
+// probe runs whichever of c's probes are due. Liveness and readiness wait
+// for the startup probe to pass; a startup or liveness probe that fails
+// its threshold kills the container, and its restart policy takes it from
+// there.
+func (k *kubelet) probe(ctx context.Context, w *worker, p *corev1.Pod, c *corev1.Container, st *ctrState) {
+	ps := w.probes[st.id]
+	if ps == nil {
+		ps = &probeState{fails: map[string]int32{}, successes: map[string]int32{}, last: map[string]time.Time{}}
+		w.probes[st.id] = ps
+	}
+	if c.StartupProbe != nil && !ps.started {
+		if ok, due := k.tick(ctx, ps, "startup", c.StartupProbe, p, c, st); due && ok {
+			ps.started = true
+		} else if due && ps.fails["startup"] >= c.StartupProbe.FailureThreshold {
+			k.killForProbe(ctx, w, p, st, "startup")
+		}
+		return
+	}
+	ps.started = true
+	if pr := c.LivenessProbe; pr != nil {
+		if ok, due := k.tick(ctx, ps, "liveness", pr, p, c, st); due && !ok && ps.fails["liveness"] >= pr.FailureThreshold {
+			k.killForProbe(ctx, w, p, st, "liveness")
+			return
+		}
+	}
+	if pr := c.ReadinessProbe; pr != nil {
+		if _, due := k.tick(ctx, ps, "readiness", pr, p, c, st); due {
+			switch {
+			case ps.successes["readiness"] >= pr.SuccessThreshold:
+				ps.ready = true
+			case ps.fails["readiness"] >= pr.FailureThreshold:
+				ps.ready = false
+			}
+		}
+	}
+}
+
+// tick runs probe kind if its initial delay and period have passed, and
+// counts the result.
+func (k *kubelet) tick(ctx context.Context, ps *probeState, kind string, pr *corev1.Probe, p *corev1.Pod, c *corev1.Container, st *ctrState) (ok, due bool) {
+	now := time.Now()
+	if now.Sub(st.started) < time.Duration(pr.InitialDelaySeconds)*time.Second ||
+		now.Sub(ps.last[kind]) < time.Duration(pr.PeriodSeconds)*time.Second {
+		return false, false
+	}
+	ps.last[kind] = now
+	ok = k.runProbe(ctx, pr, c, st) == nil
+	if ok {
+		ps.successes[kind]++
+		ps.fails[kind] = 0
+	} else {
+		ps.fails[kind]++
+		ps.successes[kind] = 0
+	}
+	return ok, true
+}
+
+// runProbe runs one probe, failing on anything but success within its
+// timeout.
+func (k *kubelet) runProbe(ctx context.Context, pr *corev1.Probe, c *corev1.Container, st *ctrState) error {
+	timeout := time.Duration(max(pr.TimeoutSeconds, 1)) * time.Second
+	switch {
+	case pr.Exec != nil:
+		code, err := k.execIn(ctx, st.id, pr.Exec.Command, timeout)
+		if err == nil && code != 0 {
+			err = fmt.Errorf("exit code %d", code)
+		}
+		return err
+	case pr.HTTPGet != nil:
+		g := pr.HTTPGet
+		port, err := probePort(g.Port, c)
+		if err != nil {
+			return err
+		}
+		host := cmp.Or(g.Host, k.ip)
+		scheme := strings.ToLower(cmp.Or(string(g.Scheme), "http"))
+		cl := &http.Client{Timeout: timeout, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+		resp, err := cl.Get(fmt.Sprintf("%s://%s%s", scheme, net.JoinHostPort(host, strconv.Itoa(port)), g.Path))
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+			return fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		return nil
+	case pr.TCPSocket != nil:
+		port, err := probePort(pr.TCPSocket.Port, c)
+		if err != nil {
+			return err
+		}
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort(cmp.Or(pr.TCPSocket.Host, k.ip), strconv.Itoa(port)), timeout)
+		if err != nil {
+			return err
+		}
+		return conn.Close()
+	}
+	return fmt.Errorf("unsupported probe")
+}
+
+// probePort resolves a probe's port, a number or the name of one of the
+// container's ports.
+func probePort(port intstr.IntOrString, c *corev1.Container) (int, error) {
+	if port.Type == intstr.Int {
+		return port.IntValue(), nil
+	}
+	for _, p := range c.Ports {
+		if p.Name == port.StrVal {
+			return int(p.ContainerPort), nil
+		}
+	}
+	return 0, fmt.Errorf("container has no port named %s", port.StrVal)
+}
+
+// execIn runs cmd in container id beside its process, with its
+// environment, and returns its exit code.
+func (k *kubelet) execIn(ctx context.Context, id string, cmd []string, timeout time.Duration) (int, error) {
+	c, err := k.ctr.LoadContainer(ctx, id)
+	if err != nil {
+		return 0, err
+	}
+	task, err := c.Task(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	spec, err := c.Spec(ctx)
+	if err != nil {
+		return 0, err
+	}
+	pspec := *spec.Process
+	pspec.Args, pspec.Terminal = cmd, false
+	proc, err := task.Exec(ctx, "exec-"+randomID()[:12], &pspec, cio.NullIO)
+	if err != nil {
+		return 0, err
+	}
+	defer proc.Delete(context.WithoutCancel(ctx), client.WithProcessKill)
+	exited, err := proc.Wait(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if err := proc.Start(ctx); err != nil {
+		return 0, err
+	}
+	select {
+	case e := <-exited:
+		return int(e.ExitCode()), nil
+	case <-time.After(timeout):
+		return 0, fmt.Errorf("timed out after %s", timeout)
+	}
+}
+
+// killForProbe stops a container that failed a probe, within the pod's
+// grace period.
+func (k *kubelet) killForProbe(ctx context.Context, w *worker, p *corev1.Pod, st *ctrState, kind string) {
+	fmt.Fprintf(os.Stderr, "%s: container %s failed its %s probe; killing it\n", w.key, st.id, kind)
+	delete(w.probes, st.id)
+	c, err := k.ctr.LoadContainer(ctx, st.id)
+	if err != nil {
+		return
+	}
+	task, err := c.Task(ctx, nil)
+	if err != nil {
+		return
+	}
+	grace := int64(30)
+	if p.Spec.TerminationGracePeriodSeconds != nil {
+		grace = *p.Spec.TerminationGracePeriodSeconds
+	}
+	if err := stopTask(ctx, task, time.Now().Add(time.Duration(grace)*time.Second)); err != nil {
+		fmt.Fprintf(os.Stderr, "error: kill container %s: %v\n", st.id, err)
+	}
+}
+
+// mirrorAnnotation marks a mirror pod, and a static pod: its value is the
+// static pod's UID.
+const mirrorAnnotation = "kubernetes.io/config.mirror"
+
+// getPod is the pod worker w syncs: from the API server, or for a static
+// pod from its manifest, carrying its mirror pod's status.
+func (k *kubelet) getPod(w *worker) (*corev1.Pod, bool) {
+	if !w.static {
+		obj, ok, _ := k.pods.GetByKey(w.key)
+		if !ok || obj.(*corev1.Pod).UID != w.uid {
+			return nil, false
+		}
+		return obj.(*corev1.Pod), true
+	}
+	k.mu.Lock()
+	sp, ok := k.static[w.uid]
+	k.mu.Unlock()
+	if !ok {
+		return nil, false
+	}
+	p := sp.DeepCopy()
+	if m := k.mirror(w.key, w.uid); m != nil {
+		p.Status = m.Status
+	}
+	return p, true
+}
+
+// mirror is the live mirror pod of static pod uid, if there is one.
+func (k *kubelet) mirror(key string, uid types.UID) *corev1.Pod {
+	obj, ok, _ := k.pods.GetByKey(key)
+	if !ok {
+		return nil
+	}
+	m := obj.(*corev1.Pod)
+	if m.Annotations[mirrorAnnotation] != string(uid) || m.DeletionTimestamp != nil {
+		return nil
+	}
+	return m
+}
+
+// createMirror publishes static pod sp to the API server, owned by the Node.
+func (k *kubelet) createMirror(ctx context.Context, sp *corev1.Pod) error {
+	m := sp.DeepCopy()
+	m.UID, m.Status = "", corev1.PodStatus{}
+	m.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "Node", Name: k.node.Name, UID: k.node.UID, Controller: ptr(true)}}
+	_, err := k.cs.CoreV1().Pods(m.Namespace).Create(ctx, m, metav1.CreateOptions{})
+	if apierrors.IsAlreadyExists(err) {
+		return nil
+	}
+	return err
+}
+
+// stopStatic stops a static pod whose manifest is gone, within its grace
+// period. Housekeeping removes its mirror pod.
+func (k *kubelet) stopStatic(ctx context.Context, p *corev1.Pod) {
+	grace := int64(30)
+	if p.Spec.TerminationGracePeriodSeconds != nil {
+		grace = *p.Spec.TerminationGracePeriodSeconds
+	}
+	if err := k.stopContainers(ctx, p, time.Duration(grace)*time.Second); err != nil {
+		fmt.Fprintf(os.Stderr, "error: stop static pod %s: %v\n", p.Name, err)
+	}
+}
+
+// loadManifests reads every pod manifest in dir. A static pod is named for
+// its node, and its UID is a hash of the file and the node, so the same
+// file always makes the same pod.
+func (k *kubelet) loadManifests(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	pods := map[types.UID]*corev1.Pod{}
+	for _, e := range entries {
+		if ext := filepath.Ext(e.Name()); e.IsDir() || (ext != ".yaml" && ext != ".yml" && ext != ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			return err
+		}
+		p := &corev1.Pod{}
+		if err := yaml.Unmarshal(data, p); err != nil {
+			fmt.Fprintf(os.Stderr, "error: manifest %s: %v\n", e.Name(), err)
+			continue
+		}
+		sum := md5.Sum(append(data, k.name...))
+		uid := types.UID(hex.EncodeToString(sum[:]))
+		p.UID = uid
+		p.Name += "-" + k.name
+		p.Namespace = cmp.Or(p.Namespace, "default")
+		p.Spec.NodeName = k.name
+		p.Spec.RestartPolicy = cmp.Or(p.Spec.RestartPolicy, corev1.RestartPolicyAlways)
+		if p.Annotations == nil {
+			p.Annotations = map[string]string{}
+		}
+		p.Annotations[mirrorAnnotation] = string(uid)
+		p.Annotations["kubernetes.io/config.hash"] = string(uid)
+		p.Annotations["kubernetes.io/config.source"] = "file"
+		pods[uid] = p
+	}
+	k.mu.Lock()
+	k.static = pods
+	k.mu.Unlock()
+	return nil
+}
+
+// overLimit says which emptyDir, if any, has outgrown its sizeLimit.
+func (k *kubelet) overLimit(p *corev1.Pod) string {
+	for _, v := range p.Spec.Volumes {
+		if v.EmptyDir == nil || v.EmptyDir.SizeLimit == nil {
+			continue
+		}
+		dir := filepath.Join(k.podDir(p.UID), "volumes", "kubernetes.io~empty-dir", v.Name)
+		if used := dirSize(dir); used > v.EmptyDir.SizeLimit.Value() {
+			return fmt.Sprintf("Usage of EmptyDir volume %q exceeds the limit %q. ", v.Name, v.EmptyDir.SizeLimit.String())
+		}
+	}
+	return ""
+}
+
+// dirSize is the bytes the files under dir hold.
+func dirSize(dir string) int64 {
+	var n int64
+	filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			if info, err := d.Info(); err == nil {
+				n += info.Size()
+			}
+		}
+		return nil
+	})
+	return n
+}
+
+// evict kills a pod's containers at once and leaves the pod Failed, with
+// reason Evicted and a DisruptionTarget condition saying why.
+func (k *kubelet) evict(ctx context.Context, w *worker, p *corev1.Pod, msg string) error {
+	fmt.Fprintf(os.Stderr, "evicting %s: %s\n", w.key, msg)
+	if err := k.stopContainers(ctx, p, 0); err != nil {
+		return err
+	}
+	states, err := k.podContainers(ctx, p.UID)
+	if err != nil {
+		return err
+	}
+	s := k.podStatus(p, states, w)
+	s.Phase, s.Reason, s.Message = corev1.PodFailed, "Evicted", msg
+	s.Conditions = append(s.Conditions, corev1.PodCondition{
+		Type: corev1.DisruptionTarget, Status: corev1.ConditionTrue,
+		Reason: "TerminationByKubelet", Message: msg, LastTransitionTime: stamp(time.Now()),
+	})
+	return k.writeStatus(ctx, p, s)
+}
+
+// serve answers the API server on --port over HTTPS: the API server proxies
+// kubectl logs to /containerLogs/NAMESPACE/POD/CONTAINER here.
+// ponytail: a self-signed certificate and no client authentication; a real
+// kubelet checks the API server's client certificate against the cluster CA.
+func (k *kubelet) serve(ctx context.Context) error {
+	cert, err := selfSigned(k.name)
+	if err != nil {
+		return err
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /containerLogs/{ns}/{pod}/{container}", k.containerLogs)
+	srv := &http.Server{
+		Addr:      fmt.Sprintf(":%d", k.port),
+		Handler:   mux,
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
+	}
+	ln, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		return err
+	}
+	go srv.ServeTLS(ln, "", "")
+	go func() {
+		<-ctx.Done()
+		srv.Close()
+	}()
+	return nil
+}
+
+// containerLogs serves one container's log file: the latest run's, or with
+// previous=true the one before it, all of it or its last tailLines lines.
+func (k *kubelet) containerLogs(rw http.ResponseWriter, r *http.Request) {
+	obj, ok, _ := k.pods.GetByKey(r.PathValue("ns") + "/" + r.PathValue("pod"))
+	if !ok {
+		http.Error(rw, "no such pod", http.StatusNotFound)
+		return
+	}
+	p := obj.(*corev1.Pod)
+	uid := p.UID
+	if m, ok := p.Annotations[mirrorAnnotation]; ok {
+		uid = types.UID(m)
+	}
+	dir := filepath.Join(k.root, "logs", fmt.Sprintf("%s_%s_%s", p.Namespace, p.Name, uid), r.PathValue("container"))
+	runs, _ := filepath.Glob(filepath.Join(dir, "*.log"))
+	latest := -1
+	for _, f := range runs {
+		if n, err := strconv.Atoi(strings.TrimSuffix(filepath.Base(f), ".log")); err == nil {
+			latest = max(latest, n)
+		}
+	}
+	if r.URL.Query().Get("previous") == "true" {
+		latest--
+	}
+	if latest < 0 {
+		http.Error(rw, "no logs for that container", http.StatusNotFound)
+		return
+	}
+	data, err := os.ReadFile(filepath.Join(dir, strconv.Itoa(latest)+".log"))
+	if err != nil {
+		http.Error(rw, err.Error(), http.StatusNotFound)
+		return
+	}
+	if n, err := strconv.Atoi(r.URL.Query().Get("tailLines")); err == nil {
+		lines := strings.SplitAfter(string(data), "\n")
+		if lines[len(lines)-1] == "" {
+			lines = lines[:len(lines)-1]
+		}
+		data = []byte(strings.Join(lines[max(len(lines)-n, 0):], ""))
+	}
+	rw.Header().Set("Content-Type", "text/plain")
+	rw.Write(data)
+}
+
+// selfSigned makes a TLS certificate for the kubelet's server.
+func selfSigned(name string) (tls.Certificate, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: name},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(365 * 24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{name},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, nil
 }
