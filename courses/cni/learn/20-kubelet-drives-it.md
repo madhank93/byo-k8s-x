@@ -1,6 +1,6 @@
 ---
 title: Let the kubelet drive it
-concepts: [/etc/cni/net.d, containerd CRI, pod sandbox, RunPodSandbox]
+concepts: [/etc/cni/net.d, containerd CRI, pod sandbox, RunPodSandbox, GC]
 ---
 
 ## Core concept
@@ -20,6 +20,18 @@ pod there and checks:
 - the pod runs, with an IP from the stage's subnet;
 - its host veth is attached to the bridge;
 - after the pod is deleted, DEL has detached it.
+
+A runtime can lose a DEL: it crashes between deleting the sandbox and
+calling the plugin, and the address stays leased forever. CNI 1.1 adds
+**GC** for that. The runtime calls it with no container, and lists in the
+config every attachment it still knows:
+
+```json
+"cni.dev/valid-attachments": [{"containerID": "…", "ifname": "eth0"}]
+```
+
+GC frees whatever the plugin holds for anyone else. The tester leases two
+addresses, lists one of them, and checks GC released only the other.
 
 A failed ADD surfaces as a pod event:
 `Failed to create pod sandbox: … failed to setup network for sandbox …`,

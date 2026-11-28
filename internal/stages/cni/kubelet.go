@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -99,10 +100,50 @@ func stageKubeletDrivesIt(w *work) error {
 	}); err != nil {
 		return err
 	}
-	return wait("DEL to detach the pod's veth from "+w.bridge(), 30*time.Second, func(context.Context) (bool, error) {
+	if err := wait("DEL to detach the pod's veth from "+w.bridge(), 30*time.Second, func(context.Context) (bool, error) {
 		n, err := members()
 		return err == nil && n == 0, nil
-	})
+	}); err != nil {
+		return err
+	}
+	return w.gc()
+}
+
+// gc plays a runtime's garbage collection: with one container it still knows
+// and one whose DEL it lost, GC must free the lost one's lease and only that.
+func (w *work) gc() error {
+	ipam := w.pool(fmt.Sprintf("10.217.%d.0/29", w.n))
+	ipam["dataDir"] = w.dir + "/gc"
+	conf := w.conf(map[string]any{"bridge": w.bridge(), "ipam": ipam})
+	live, _, err := w.add(node1, "live", conf)
+	if err != nil {
+		return err
+	}
+	lost, _, err := w.add(node1, "lost", conf)
+	if err != nil {
+		return err
+	}
+	conf["cniVersion"] = "1.1.0"
+	conf["cni.dev/valid-attachments"] = []any{map[string]any{"containerID": w.id("live"), "ifname": "eth0"}}
+	res, err := w.invoke(call{command: "GC"}, conf)
+	if err != nil {
+		return err
+	}
+	if err := wantExit(res, 0); err != nil {
+		return fmt.Errorf("GC (CNI 1.1), the way containerd calls it with the attachments it knows: %w", err)
+	}
+	leases, err := w.sh(node1, "ls "+w.dir+"/gc")
+	if err != nil {
+		return err
+	}
+	have := strings.Fields(leases)
+	if slices.Contains(have, lost.addr()) {
+		return fmt.Errorf("after GC, %s is still leased; its container is not in cni.dev/valid-attachments", lost.addr())
+	}
+	if !slices.Contains(have, live.addr()) {
+		return fmt.Errorf("GC freed %s, which belongs to a container in cni.dev/valid-attachments", live.addr())
+	}
+	return nil
 }
 
 // sandboxEvents is what the kubelet said about a pod, which is where a CNI

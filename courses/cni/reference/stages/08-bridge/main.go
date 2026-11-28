@@ -93,8 +93,8 @@ type ipamConf struct {
 		Address string `json:"address"`
 		Gateway string `json:"gateway"`
 	} `json:"addresses"`
-	Subnet  string `json:"subnet"`
-	Gateway string `json:"gateway"`
+	Subnet  string  `json:"subnet"`
+	Gateway string  `json:"gateway"`
 	DataDir string  `json:"dataDir"`
 	Routes  []route `json:"routes"`
 }
