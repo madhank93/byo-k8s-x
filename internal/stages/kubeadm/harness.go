@@ -1,0 +1,409 @@
+// Package kubeadm holds the assertions for the "Build your own cluster
+// bootstrap" course — one function per stage, registered by slug.
+//
+// The learner's program is built for Linux and runs as root inside the third
+// kind worker, through runner.Node. From etcd-static-pod on it writes static
+// pod manifests into that worker's kubelet manifest directory, so the worker's
+// own kubelet runs a second, independent control plane on the node's network:
+// etcd on 2379, an API server on 6443. Nothing touches the kind cluster's own
+// control plane, and every stage tears its control plane down again.
+package kubeadm
+
+import (
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"os/exec"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/madhank93/byo-k8s-x/internal/cluster"
+	"github.com/madhank93/byo-k8s-x/internal/runner"
+	"github.com/madhank93/byo-k8s-x/internal/stages"
+	"k8s.io/client-go/tools/clientcmd"
+)
+
+// Stage is one gradable step, in the shape cmd/tester dispatches on.
+type Stage = stages.Stage
+
+var stageRegistry = map[string]Stage{}
+
+func register(s Stage) { stageRegistry[s.Slug] = s }
+
+// Lookup returns the stage with this slug.
+func Lookup(slug string) (Stage, bool) {
+	s, ok := stageRegistry[slug]
+	return s, ok
+}
+
+// node is the worker the course runs in. Its kubelet is the one that runs the
+// learner's static pods, and its network namespace is the one they bind in.
+const node = runner.Node(cluster.Name + "-worker3")
+
+const (
+	// baseDir holds one directory per stage: what kubeadm keeps in
+	// /etc/kubernetes, passed to the program as --dir.
+	baseDir = "/var/lib/byok8s-kubeadm"
+	// staticDir is the node kubelet's staticPodPath.
+	staticDir = "/etc/kubernetes/manifests"
+	// serviceCIDR is deliberately not kubeadm's default, so a program that
+	// hardcodes 10.96.0.1 is caught.
+	serviceCIDR = "10.112.0.0/12"
+	serviceIP   = "10.112.0.1"
+	extraSAN    = "byok8s-kubeadm.example"
+	extraIP     = "203.0.113.7"
+)
+
+// manifestFiles are the only files the harness ever removes from staticDir.
+var manifestFiles = []string{"etcd.yaml", "kube-apiserver.yaml", "kube-controller-manager.yaml", "kube-scheduler.yaml"}
+
+// work is one stage's fixtures: its --dir, where its manifests go, and the
+// facts about the node a bootstrap needs.
+type work struct {
+	ctx       context.Context
+	dir       string
+	manifests string
+	ip        string
+	version   string
+	etcdImage string
+}
+
+// newWork installs the program and clears anything an earlier run left.
+// live picks the kubelet's real manifest directory; stages before etcd get a
+// scratch one, so nothing they write is ever run.
+func newWork(ctx context.Context, slug, bin string, live bool) (*work, error) {
+	if err := node.Install(ctx, bin); err != nil {
+		return nil, err
+	}
+	w := &work{ctx: ctx, dir: baseDir + "/" + slug}
+	w.manifests = w.dir + "/manifests"
+	if live {
+		w.manifests = staticDir
+	}
+	if err := w.clean(); err != nil {
+		return nil, err
+	}
+	out, err := exec.CommandContext(ctx, "docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", string(node)).Output()
+	if err != nil {
+		return nil, fmt.Errorf("find node %s's address: %w", node, err)
+	}
+	if f := strings.Fields(string(out)); len(f) > 0 {
+		w.ip = f[0]
+	}
+	if w.ip == "" {
+		return nil, fmt.Errorf("node %s has no IPv4 address on the kind network", node)
+	}
+	if w.version, err = w.sh(`kubelet --version | awk '{print $2}'`); err != nil {
+		return nil, err
+	}
+	w.version = strings.TrimSpace(w.version)
+	if w.etcdImage, err = w.sh(`crictl images -o json | grep -o '"registry.k8s.io/etcd:[^"]*"' | head -1 | tr -d '"'`); err != nil {
+		return nil, err
+	}
+	w.etcdImage = strings.TrimSpace(w.etcdImage)
+	if w.etcdImage == "" {
+		return nil, fmt.Errorf("node %s has no registry.k8s.io/etcd image preloaded", node)
+	}
+	return w, nil
+}
+
+func (w *work) close() { w.clean() }
+
+// clean removes the control plane's manifests, waits for the kubelet to stop
+// its pods, and deletes the stage's directory.
+func (w *work) clean() error {
+	if err := node.Sweep(w.ctx); err != nil {
+		return err
+	}
+	var rm []string
+	for _, f := range manifestFiles {
+		rm = append(rm, staticDir+"/"+f)
+	}
+	if _, err := w.sh("rm -f " + strings.Join(rm, " ")); err != nil {
+		return err
+	}
+	if err := w.waitGone(90 * time.Second); err != nil {
+		return err
+	}
+	_, err := w.sh(fmt.Sprintf("rm -rf %q", w.dir))
+	return err
+}
+
+// podPattern matches the static pods a control plane on this node runs.
+var podPattern = fmt.Sprintf("^(etcd|kube-apiserver|kube-controller-manager|kube-scheduler)-%s$", node)
+
+// waitGone waits until the kubelet has no control-plane pod sandbox left and
+// nothing listens on the control plane's ports.
+func (w *work) waitGone(limit time.Duration) error {
+	deadline := time.Now().Add(limit)
+	for {
+		out, err := w.sh(fmt.Sprintf(`crictl pods -q --name %q --state ready; ss -Hltn '( sport = :6443 or sport = :2379 or sport = :2380 or sport = :10257 or sport = :10259 )'`, podPattern))
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(out) == "" {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the control plane on node %s is still running %s after its manifests were removed:\n%s", node, limit, tail(out))
+		}
+		time.Sleep(time.Second)
+	}
+}
+
+// initArgs is the init command line every stage runs.
+func (w *work) initArgs() []string {
+	return []string{"init",
+		"--dir", w.dir,
+		"--manifest-dir", w.manifests,
+		"--node-name", string(node),
+		"--advertise-address", w.ip,
+		"--kubernetes-version", w.version,
+		"--etcd-image", w.etcdImage,
+		"--service-cidr", serviceCIDR,
+		"--apiserver-cert-extra-sans", extraSAN + "," + extraIP,
+	}
+}
+
+// app runs the learner's program in the node.
+func (w *work) app(timeout time.Duration, args ...string) (*runner.Result, error) {
+	return node.Invoke(w.ctx, nil, timeout, args...)
+}
+
+// init runs init and requires it to succeed.
+func (w *work) init() (*runner.Result, error) {
+	res, err := w.app(4*time.Minute, w.initArgs()...)
+	if err != nil {
+		return nil, err
+	}
+	if err := wantExit(res, 0); err != nil {
+		return nil, fmt.Errorf("init %s: %w", strings.Join(w.initArgs()[1:], " "), err)
+	}
+	return res, nil
+}
+
+// sh runs a harness script in the node and returns its stdout, failing on a
+// non-zero exit.
+func (w *work) sh(script string) (string, error) {
+	res, err := node.Exec(w.ctx, time.Minute, "sh", "-c", script)
+	if err != nil {
+		return "", err
+	}
+	if res.ExitCode != 0 {
+		return "", fmt.Errorf("in node %s, %q failed: %s", node, script, res.Stderr)
+	}
+	return res.Stdout, nil
+}
+
+func (w *work) read(rel string) (string, error) { return node.ReadFile(w.ctx, w.dir+"/"+rel) }
+
+// mode is a file's permission bits in the node, as stat prints them.
+func (w *work) mode(rel string) (string, error) {
+	out, err := w.sh(fmt.Sprintf("stat -c %%a %q", w.dir+"/"+rel))
+	return strings.TrimSpace(out), err
+}
+
+// cert reads one PEM certificate from the stage's directory.
+func (w *work) cert(rel string) (*x509.Certificate, error) {
+	data, err := w.read(rel)
+	if err != nil {
+		return nil, err
+	}
+	return parseCert(rel, []byte(data))
+}
+
+func parseCert(what string, data []byte) (*x509.Certificate, error) {
+	b, _ := pem.Decode(data)
+	if b == nil || b.Type != "CERTIFICATE" {
+		return nil, fmt.Errorf("%s is not a PEM CERTIFICATE block", what)
+	}
+	c, err := x509.ParseCertificate(b.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", what, err)
+	}
+	return c, nil
+}
+
+// key reads one PEM private key, in any encoding the components accept.
+func (w *work) key(rel string) (crypto.Signer, error) {
+	data, err := w.read(rel)
+	if err != nil {
+		return nil, err
+	}
+	return parseKey(rel, []byte(data))
+}
+
+func parseKey(what string, data []byte) (crypto.Signer, error) {
+	b, _ := pem.Decode(data)
+	if b == nil {
+		return nil, fmt.Errorf("%s holds no PEM block", what)
+	}
+	var k any
+	var err error
+	switch b.Type {
+	case "RSA PRIVATE KEY":
+		k, err = x509.ParsePKCS1PrivateKey(b.Bytes)
+	case "EC PRIVATE KEY":
+		k, err = x509.ParseECPrivateKey(b.Bytes)
+	case "PRIVATE KEY":
+		k, err = x509.ParsePKCS8PrivateKey(b.Bytes)
+	default:
+		return nil, fmt.Errorf("%s is a %q PEM block, not a private key", what, b.Type)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", what, err)
+	}
+	s, ok := k.(crypto.Signer)
+	if !ok {
+		return nil, fmt.Errorf("%s is not a signing key", what)
+	}
+	return s, nil
+}
+
+// samePublic reports whether two public keys are the same key.
+func samePublic(a, b crypto.PublicKey) bool {
+	type equaler interface{ Equal(crypto.PublicKey) bool }
+	switch k := a.(type) {
+	case *rsa.PublicKey, *ecdsa.PublicKey, ed25519.PublicKey:
+		return k.(equaler).Equal(b)
+	}
+	return false
+}
+
+// wantKeyFor checks that a private key file holds the key a certificate was
+// issued for, and that only root can read it.
+func (w *work) wantKeyFor(keyRel string, c *x509.Certificate) error {
+	k, err := w.key(keyRel)
+	if err != nil {
+		return err
+	}
+	if !samePublic(k.Public(), c.PublicKey) {
+		return fmt.Errorf("%s is not the private key of the certificate beside it", keyRel)
+	}
+	m, err := w.mode(keyRel)
+	if err != nil {
+		return err
+	}
+	if m != "600" {
+		return fmt.Errorf("%s has mode %s; a private key must be 0600, readable by root alone", keyRel, m)
+	}
+	return nil
+}
+
+// wantSignedBy checks that c was issued by ca.
+func wantSignedBy(what string, c, ca *x509.Certificate, caName string) error {
+	if err := c.CheckSignatureFrom(ca); err != nil {
+		return fmt.Errorf("%s is not signed by %s: %v", what, caName, err)
+	}
+	if c.Issuer.String() != ca.Subject.String() {
+		return fmt.Errorf("%s names issuer %q, but %s's subject is %q", what, c.Issuer, caName, ca.Subject)
+	}
+	return nil
+}
+
+// wantValidNow checks a certificate is usable now and for about as long as
+// want.
+func wantValidNow(what string, c *x509.Certificate, want time.Duration) error {
+	now := time.Now()
+	if c.NotBefore.After(now) {
+		return fmt.Errorf("%s is not valid until %s", what, c.NotBefore)
+	}
+	if left := c.NotAfter.Sub(now); left < want*9/10 || left > want*11/10+24*time.Hour {
+		return fmt.Errorf("%s expires %s, %s from now; expected about %s", what, c.NotAfter.Format(time.RFC3339), left.Round(time.Hour), want)
+	}
+	return nil
+}
+
+const year = 365 * 24 * time.Hour
+
+func tail(s string) string {
+	ls := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	if len(ls) > 40 {
+		ls = append([]string{"…"}, ls[len(ls)-40:]...)
+	}
+	return "  " + strings.Join(ls, "\n  ")
+}
+
+func wantExit(res *runner.Result, code int) error {
+	if res.ExitCode != code {
+		return fmt.Errorf("expected exit %d, got %d\nstdout:\n%s\nstderr:\n%s", code, res.ExitCode, tail(res.Stdout), tail(res.Stderr))
+	}
+	return nil
+}
+
+// wantError is a refusal: exit 1 with a reason on stderr, which a crash
+// (exit 2, a stack trace) is not.
+func wantError(res *runner.Result, why string) error {
+	if res.ExitCode != 1 || strings.TrimSpace(res.Stderr) == "" {
+		return fmt.Errorf("%s, so expected exit 1 with an error message on stderr, got exit %d\nstdout:\n%s\nstderr:\n%s",
+			why, res.ExitCode, tail(res.Stdout), tail(res.Stderr))
+	}
+	return nil
+}
+
+var tokenPattern = regexp.MustCompile(`^([a-z0-9]{6})\.([a-z0-9]{16})$`)
+
+func pretty(v any) string {
+	b, _ := json.MarshalIndent(v, "  ", "  ")
+	return string(b)
+}
+
+// kubeconf is what one kubeconfig file says.
+type kubeconf struct {
+	raw    []byte
+	server string
+	ca     *x509.Certificate
+	cert   *x509.Certificate
+	key    crypto.Signer
+	token  string
+}
+
+// kubeconfig reads and parses a kubeconfig from the stage's directory,
+// following its current context.
+func (w *work) kubeconfig(rel string) (*kubeconf, error) {
+	data, err := w.read(rel)
+	if err != nil {
+		return nil, err
+	}
+	return parseKubeconfig(rel, []byte(data))
+}
+
+func parseKubeconfig(what string, data []byte) (*kubeconf, error) {
+	cfg, err := clientcmd.Load(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s is not a kubeconfig: %w", what, err)
+	}
+	ctx, ok := cfg.Contexts[cfg.CurrentContext]
+	if !ok {
+		return nil, fmt.Errorf("%s's current-context %q names no context", what, cfg.CurrentContext)
+	}
+	cl, ok := cfg.Clusters[ctx.Cluster]
+	if !ok {
+		return nil, fmt.Errorf("%s's context names cluster %q, which it does not define", what, ctx.Cluster)
+	}
+	u, ok := cfg.AuthInfos[ctx.AuthInfo]
+	if !ok {
+		return nil, fmt.Errorf("%s's context names user %q, which it does not define", what, ctx.AuthInfo)
+	}
+	kc := &kubeconf{raw: data, server: cl.Server, token: u.Token}
+	if kc.ca, err = parseCert(what+" certificate-authority-data", cl.CertificateAuthorityData); err != nil {
+		return nil, err
+	}
+	if u.Token != "" {
+		return kc, nil
+	}
+	if kc.cert, err = parseCert(what+" client-certificate-data", u.ClientCertificateData); err != nil {
+		return nil, err
+	}
+	if kc.key, err = parseKey(what+" client-key-data", u.ClientKeyData); err != nil {
+		return nil, err
+	}
+	return kc, nil
+}

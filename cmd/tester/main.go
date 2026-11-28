@@ -28,6 +28,7 @@ import (
 	apiserverstages "github.com/madhank93/byo-k8s-x/internal/stages/apiserver"
 	controllerstages "github.com/madhank93/byo-k8s-x/internal/stages/controller"
 	helmstages "github.com/madhank93/byo-k8s-x/internal/stages/helm"
+	kubeadmstages "github.com/madhank93/byo-k8s-x/internal/stages/kubeadm"
 	kubectlstages "github.com/madhank93/byo-k8s-x/internal/stages/kubectl"
 	kustomizestages "github.com/madhank93/byo-k8s-x/internal/stages/kustomize"
 	runtimestages "github.com/madhank93/byo-k8s-x/internal/stages/runtime"
@@ -59,6 +60,7 @@ var courses = map[string]course{
 	"helm":       {lookup: helmstages.Lookup, cluster: true},
 	"kustomize":  {lookup: kustomizestages.Lookup},
 	"runtime":    {lookup: runtimestages.Lookup, node: true},
+	"kubeadm":    {lookup: kubeadmstages.Lookup, node: true},
 }
 
 type testCase struct {
