@@ -847,9 +847,6 @@ func (k *kubelet) podStatus(p *corev1.Pod, states map[string]*ctrState, w *worke
 			if c.StartupProbe != nil && (ps == nil || !ps.started) {
 				cs.Started, cs.Ready = ptr(false), false
 			}
-			if c.ReadinessProbe != nil && (ps == nil || !ps.ready) {
-				cs.Ready = false
-			}
 		}
 		s.ContainerStatuses = append(s.ContainerStatuses, cs)
 	}
@@ -1609,15 +1606,15 @@ func oomKilled(ctx context.Context, c client.Container) bool {
 
 // probeState is one run of a container as its probes have found it.
 type probeState struct {
-	started, ready bool
+	started bool
 	// fails and successes count consecutive results, by probe kind.
 	fails, successes map[string]int32
 	last             map[string]time.Time
 }
 
-// probe runs whichever of c's probes are due. Liveness and readiness wait
-// for the startup probe to pass; a startup or liveness probe that fails
-// its threshold kills the container, and its restart policy takes it from
+// probe runs whichever of c's probes are due. Liveness waits for the
+// startup probe to pass; a startup or liveness probe that fails its
+// threshold kills the container, and its restart policy takes it from
 // there.
 func (k *kubelet) probe(ctx context.Context, w *worker, p *corev1.Pod, c *corev1.Container, st *ctrState) {
 	ps := w.probes[st.id]
@@ -1638,16 +1635,6 @@ func (k *kubelet) probe(ctx context.Context, w *worker, p *corev1.Pod, c *corev1
 		if ok, due := k.tick(ctx, ps, "liveness", pr, p, c, st); due && !ok && ps.fails["liveness"] >= pr.FailureThreshold {
 			k.killForProbe(ctx, w, p, st, "liveness")
 			return
-		}
-	}
-	if pr := c.ReadinessProbe; pr != nil {
-		if _, due := k.tick(ctx, ps, "readiness", pr, p, c, st); due {
-			switch {
-			case ps.successes["readiness"] >= pr.SuccessThreshold:
-				ps.ready = true
-			case ps.fails["readiness"] >= pr.FailureThreshold:
-				ps.ready = false
-			}
 		}
 	}
 }
@@ -1701,16 +1688,6 @@ func (k *kubelet) runProbe(ctx context.Context, pr *corev1.Probe, c *corev1.Cont
 			return fmt.Errorf("HTTP %d", resp.StatusCode)
 		}
 		return nil
-	case pr.TCPSocket != nil:
-		port, err := probePort(pr.TCPSocket.Port, c)
-		if err != nil {
-			return err
-		}
-		conn, err := net.DialTimeout("tcp", net.JoinHostPort(cmp.Or(pr.TCPSocket.Host, k.ip), strconv.Itoa(port)), timeout)
-		if err != nil {
-			return err
-		}
-		return conn.Close()
 	}
 	return fmt.Errorf("unsupported probe")
 }
