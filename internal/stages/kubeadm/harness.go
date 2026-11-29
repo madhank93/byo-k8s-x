@@ -602,13 +602,14 @@ func whoami(ctx context.Context, cs kubernetes.Interface) (authnv1.UserInfo, err
 	return r.Status.UserInfo, nil
 }
 
-// waitAPI waits for the new API server to answer /readyz as admin.
+// waitAPI waits for the new API server to answer /readyz as admin. On a
+// small CI runner etcd and the API server can crash-loop for minutes first.
 func (w *work) waitAPI() (*kubernetes.Clientset, error) {
 	cs, err := w.clientFor("admin.conf")
 	if err != nil {
 		return nil, err
 	}
-	err = poll(2*time.Minute, func() error {
+	err = poll(5*time.Minute, func() error {
 		_, err := cs.Discovery().RESTClient().Get().AbsPath("/readyz").DoRaw(w.ctx)
 		return err
 	})

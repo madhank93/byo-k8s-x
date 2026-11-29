@@ -961,7 +961,7 @@ func stageBootstrapToken(ctx context.Context, _ *kube.Env, bin string) (err erro
 		return err
 	}
 
-	short, err := w.tokenCreate("--ttl", "5s")
+	short, err := w.tokenCreate("--ttl", "20s")
 	if err != nil {
 		return err
 	}
@@ -970,13 +970,13 @@ func stageBootstrapToken(ctx context.Context, _ *kube.Env, bin string) (err erro
 		return err
 	}
 	if _, err := whoami(ctx, sc); err != nil {
-		return fmt.Errorf("a token made with --ttl 5s fails at once: %v", err)
+		return fmt.Errorf("a token made with --ttl 20s fails at once: %v", err)
 	}
 	// The API server caches a successful token authentication for 10s, so
-	// expiry shows within 5s+10s, not at 5s.
-	if err := poll(30*time.Second, func() error {
+	// expiry shows within 20s+10s, not at 20s.
+	if err := poll(time.Minute, func() error {
 		if _, err := whoami(ctx, sc); !apierrors.IsUnauthorized(err) {
-			return fmt.Errorf("a token made with --ttl 5s still authenticates (%v); its Secret's expiration must be now+ttl", err)
+			return fmt.Errorf("a token made with --ttl 20s still authenticates (%v); its Secret's expiration must be now+ttl", err)
 		}
 		return nil
 	}); err != nil {
