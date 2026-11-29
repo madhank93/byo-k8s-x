@@ -1244,6 +1244,18 @@ func (w *work) wantJoined(dir, nodeName string) error {
 	return nil
 }
 
+// wantNoKubeletConf checks a refused join wrote no credentials.
+func (w *work) wantNoKubeletConf(dir string) error {
+	out, err := w.sh(fmt.Sprintf("test -e %s/%s/kubelet.conf && echo yes || true", w.dir, dir))
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(out) == "yes" {
+		return fmt.Errorf("a join that refused the cluster still wrote %s/kubelet.conf", dir)
+	}
+	return nil
+}
+
 // stageNodeJoin — join finds the cluster with a token and a CA pin alone,
 // refuses a cluster whose CA or signature does not match, and comes away
 // with a kubelet.conf of the node's own.
@@ -1277,16 +1289,19 @@ func stageNodeJoin(ctx context.Context, _ *kube.Env, bin string) (err error) {
 	if err := wantError(res, "the cluster's CA does not hash to --discovery-token-ca-cert-hash "+bad); err != nil {
 		return err
 	}
-	if out, _ := w.sh(fmt.Sprintf("test -e %s/%s/kubelet.conf && echo yes || true", w.dir, dir)); strings.TrimSpace(out) == "yes" {
-		return fmt.Errorf("a join that refused the cluster still wrote %s/kubelet.conf", dir)
+	if err := w.wantNoKubeletConf(dir); err != nil {
+		return err
 	}
 
 	forged := tokenPattern.FindStringSubmatch(tok)[1] + "." + randToken(16)
-	res, _, err = w.join("byok8s-forged", "--server", server, "--token", forged, "--discovery-token-ca-cert-hash", pin)
+	res, dir, err = w.join("byok8s-forged", "--server", server, "--token", forged, "--discovery-token-ca-cert-hash", pin)
 	if err != nil {
 		return err
 	}
 	if err := wantError(res, "with the right token id but the wrong secret, cluster-info's signature does not verify"); err != nil {
+		return err
+	}
+	if err := w.wantNoKubeletConf(dir); err != nil {
 		return err
 	}
 

@@ -9,9 +9,10 @@ Everything a new node needs fits on one line, and `kubeadm init` ends by
 printing it:
 
 ```
-kubeadm join 192.168.97.3:6443 --token abcdef.0123456789abcdef \
-  --discovery-token-ca-cert-hash sha256:…
+kubeadm join 192.168.97.3:6443 --token abcdef.0123456789abcdef --discovery-token-ca-cert-hash sha256:…
 ```
+
+It is one line, with no `\` continuation: the tester reads only the last line.
 
 `init` makes a fresh 24-hour token for it, and computes the pin from
 `pki/ca.crt` the same way `join` checks it.
