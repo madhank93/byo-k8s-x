@@ -404,7 +404,8 @@ func discover(server, id, secret, pin string) (caPEM []byte, apiServer string, e
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 	}}
 	// The controller manager signs cluster-info for a new token shortly
-	// after the token is made, so an unsigned one is worth waiting for.
+	// after the token is made, so an unsigned one is worth waiting for, as
+	// is a request a busy API server timed out.
 	var kc, sig string
 	for deadline := time.Now().Add(time.Minute); ; time.Sleep(time.Second) {
 		var cm struct {
@@ -412,7 +413,10 @@ func discover(server, id, secret, pin string) (caPEM []byte, apiServer string, e
 		}
 		resp, err := insecure.Get(server + "/api/v1/namespaces/kube-public/configmaps/cluster-info")
 		if err != nil {
-			return nil, "", err
+			if time.Now().After(deadline) {
+				return nil, "", err
+			}
+			continue
 		}
 		if resp.StatusCode == http.StatusOK {
 			err = json.NewDecoder(resp.Body).Decode(&cm)
