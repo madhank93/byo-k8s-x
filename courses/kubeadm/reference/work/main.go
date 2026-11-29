@@ -2,18 +2,23 @@
 package main
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -81,7 +86,309 @@ func runInit(args []string) error {
 	if err := saKeys(&c); err != nil {
 		return err
 	}
-	return kubeconfigs(&c, ca)
+	if err := kubeconfigs(&c, ca); err != nil {
+		return err
+	}
+	if err := etcd(&c); err != nil {
+		return err
+	}
+	if err := apiserver(&c); err != nil {
+		return err
+	}
+	if err := controllerManager(&c); err != nil {
+		return err
+	}
+	if err := scheduler(&c); err != nil {
+		return err
+	}
+	return bootstrapRBAC(&c)
+}
+
+// scheduler writes the scheduler's static pod. Its user, system:kube-scheduler,
+// is one the API server ships a ClusterRole for, so it needs no grant.
+func scheduler(c *config) error {
+	kc := filepath.Join(c.dir, "scheduler.conf")
+	return writeStaticPod(c, "kube-scheduler", "registry.k8s.io/kube-scheduler:"+c.version, []string{
+		"kube-scheduler",
+		"--kubeconfig=" + kc,
+		"--authentication-kubeconfig=" + kc,
+		"--authorization-kubeconfig=" + kc,
+		"--bind-address=127.0.0.1",
+		"--leader-elect=true",
+	}, []string{kc})
+}
+
+// controllerManager writes the controller manager's static pod. It
+// authenticates as itself through its kubeconfig, and with
+// --use-service-account-credentials runs each controller as a service
+// account of its own, so RBAC can tell them apart.
+func controllerManager(c *config) error {
+	kc := filepath.Join(c.dir, "controller-manager.conf")
+	return writeStaticPod(c, "kube-controller-manager", "registry.k8s.io/kube-controller-manager:"+c.version, []string{
+		"kube-controller-manager",
+		"--kubeconfig=" + kc,
+		"--authentication-kubeconfig=" + kc,
+		"--authorization-kubeconfig=" + kc,
+		"--bind-address=127.0.0.1",
+		"--leader-elect=true",
+		"--client-ca-file=" + c.pki("ca.crt"),
+		"--requestheader-client-ca-file=" + c.pki("front-proxy-ca.crt"),
+		"--root-ca-file=" + c.pki("ca.crt"),
+		"--service-account-private-key-file=" + c.pki("sa.key"),
+		"--use-service-account-credentials=true",
+	}, []string{filepath.Join(c.dir, "pki"), kc})
+}
+
+// apiserver writes the API server's static pod: serving TLS with the
+// cluster CA's certificate, storing in etcd as etcd's client, signing
+// service account tokens, and trusting the front proxy.
+func apiserver(c *config) error {
+	p := c.pki
+	return writeStaticPod(c, "kube-apiserver", "registry.k8s.io/kube-apiserver:"+c.version, []string{
+		"kube-apiserver",
+		"--advertise-address=" + c.advertise,
+		"--secure-port=6443",
+		"--allow-privileged=true",
+		"--authorization-mode=RBAC",
+		"--client-ca-file=" + p("ca.crt"),
+		"--tls-cert-file=" + p("apiserver.crt"),
+		"--tls-private-key-file=" + p("apiserver.key"),
+		"--etcd-servers=https://127.0.0.1:2379",
+		"--etcd-cafile=" + p("etcd/ca.crt"),
+		"--etcd-certfile=" + p("apiserver-etcd-client.crt"),
+		"--etcd-keyfile=" + p("apiserver-etcd-client.key"),
+		"--kubelet-client-certificate=" + p("apiserver-kubelet-client.crt"),
+		"--kubelet-client-key=" + p("apiserver-kubelet-client.key"),
+		"--kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname",
+		"--proxy-client-cert-file=" + p("front-proxy-client.crt"),
+		"--proxy-client-key-file=" + p("front-proxy-client.key"),
+		"--requestheader-client-ca-file=" + p("front-proxy-ca.crt"),
+		"--requestheader-allowed-names=front-proxy-client",
+		"--requestheader-username-headers=X-Remote-User",
+		"--requestheader-group-headers=X-Remote-Group",
+		"--requestheader-extra-headers-prefix=X-Remote-Extra-",
+		"--service-account-issuer=https://kubernetes.default.svc.cluster.local",
+		"--service-account-key-file=" + p("sa.pub"),
+		"--service-account-signing-key-file=" + p("sa.key"),
+		"--service-cluster-ip-range=" + c.serviceCIDR,
+	}, []string{filepath.Join(c.dir, "pki")})
+}
+
+// bootstrapRBAC waits for the API server, then grants admin.conf's group
+// cluster-admin. It goes through super-admin.conf, whose system:masters
+// group is the only identity authorized before any binding exists.
+func bootstrapRBAC(c *config) error {
+	api, err := newAPI(c, "super-admin.conf")
+	if err != nil {
+		return err
+	}
+	if err := api.waitReady(3 * time.Minute); err != nil {
+		return err
+	}
+	return api.create("/apis/rbac.authorization.k8s.io/v1/clusterrolebindings", map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1",
+		"kind":       "ClusterRoleBinding",
+		"metadata":   map[string]any{"name": "kubeadm:cluster-admins"},
+		"roleRef":    map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "cluster-admin"},
+		"subjects":   []map[string]any{{"apiGroup": "rbac.authorization.k8s.io", "kind": "Group", "name": "kubeadm:cluster-admins"}},
+	})
+}
+
+// api is an HTTP client for the new cluster, as one kubeconfig's user.
+type api struct {
+	server string
+	http   *http.Client
+}
+
+// newAPI builds a client from one of the kubeconfigs init wrote. It reads
+// back only the fields kubeconfig renders.
+func newAPI(c *config, file string) (*api, error) {
+	data, err := os.ReadFile(filepath.Join(c.dir, file))
+	if err != nil {
+		return nil, err
+	}
+	field := map[string][]byte{}
+	for _, line := range strings.Split(string(data), "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), ": ")
+		if !ok {
+			continue
+		}
+		if b, err := base64.StdEncoding.DecodeString(v); err == nil && strings.HasSuffix(k, "-data") {
+			field[k] = b
+		} else {
+			field[k] = []byte(v)
+		}
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(field["certificate-authority-data"])
+	tc := &tls.Config{RootCAs: pool}
+	if cert, ok := field["client-certificate-data"]; ok {
+		pair, err := tls.X509KeyPair(cert, field["client-key-data"])
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", file, err)
+		}
+		tc.Certificates = []tls.Certificate{pair}
+	}
+	return &api{
+		server: string(field["server"]),
+		http:   &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{TLSClientConfig: tc}},
+	}, nil
+}
+
+// waitReady polls /readyz until the API server says it is ready.
+func (a *api) waitReady(limit time.Duration) error {
+	deadline := time.Now().Add(limit)
+	for {
+		resp, err := a.http.Get(a.server + "/readyz")
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return nil
+			}
+			err = fmt.Errorf("/readyz answered %s", resp.Status)
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the API server at %s was not ready after %s: %w", a.server, limit, err)
+		}
+		time.Sleep(time.Second)
+	}
+}
+
+// do sends one request with a JSON body and decodes a JSON answer into out.
+func (a *api) do(method, path string, body, out any) (int, error) {
+	var r io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return 0, err
+		}
+		r = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, a.server+path, r)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := a.http.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 300 {
+		return resp.StatusCode, fmt.Errorf("%s %s: %s: %s", method, path, resp.Status, bytes.TrimSpace(data))
+	}
+	if out != nil {
+		return resp.StatusCode, json.Unmarshal(data, out)
+	}
+	return resp.StatusCode, nil
+}
+
+// create POSTs an object, and treats one already there as done.
+func (a *api) create(path string, obj any) error {
+	code, err := a.do("POST", path, obj, nil)
+	if code == http.StatusConflict {
+		return nil
+	}
+	return err
+}
+
+// etcd issues etcd's PKI, under a CA of its own, and writes its static pod.
+func etcd(c *config) error {
+	eca, err := ensureCA(c.pki("etcd/ca"), "etcd-ca")
+	if err != nil {
+		return err
+	}
+	// Clients dial etcd over loopback; its peers and the outside world use
+	// the node's address.
+	dns := []string{"localhost", c.nodeName}
+	ips := []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback, net.ParseIP(c.advertise)}
+	both := []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}
+	for _, l := range []struct {
+		name, cn string
+		usage    []x509.ExtKeyUsage
+		dns      []string
+		ips      []net.IP
+	}{
+		{"etcd/server", c.nodeName, both, dns, ips},
+		{"etcd/peer", c.nodeName, both, dns, ips},
+		{"etcd/healthcheck-client", "kube-etcd-healthcheck-client", []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, nil, nil},
+		{"apiserver-etcd-client", "kube-apiserver-etcd-client", []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, nil, nil},
+	} {
+		err := ensureLeaf(c.pki(l.name), eca, &x509.Certificate{
+			Subject: pkix.Name{CommonName: l.cn}, ExtKeyUsage: l.usage, DNSNames: l.dns, IPAddresses: l.ips,
+		})
+		if err != nil {
+			return err
+		}
+	}
+
+	ip := c.advertise
+	pki := c.pki("etcd")
+	data := filepath.Join(c.dir, "etcd")
+	return writeStaticPod(c, "etcd", c.etcdImage, []string{
+		"etcd",
+		"--name=" + c.nodeName,
+		"--data-dir=" + data,
+		"--listen-client-urls=https://127.0.0.1:2379,https://" + ip + ":2379",
+		"--advertise-client-urls=https://" + ip + ":2379",
+		"--listen-peer-urls=https://" + ip + ":2380",
+		"--initial-advertise-peer-urls=https://" + ip + ":2380",
+		"--initial-cluster=" + c.nodeName + "=https://" + ip + ":2380",
+		"--listen-metrics-urls=http://127.0.0.1:2381",
+		"--cert-file=" + pki + "/server.crt",
+		"--key-file=" + pki + "/server.key",
+		"--trusted-ca-file=" + pki + "/ca.crt",
+		"--client-cert-auth=true",
+		"--peer-cert-file=" + pki + "/peer.crt",
+		"--peer-key-file=" + pki + "/peer.key",
+		"--peer-trusted-ca-file=" + pki + "/ca.crt",
+		"--peer-client-cert-auth=true",
+	}, []string{pki, data})
+}
+
+// writeStaticPod writes a host-network pod for the kubelet to run, mounting
+// each of paths from the node at the same path. The file is renamed into
+// place, so the kubelet never reads half of it.
+func writeStaticPod(c *config, name, image string, command, paths []string) error {
+	var mounts, volumes []map[string]any
+	for i, p := range paths {
+		v := fmt.Sprintf("v%d", i)
+		mounts = append(mounts, map[string]any{"name": v, "mountPath": p})
+		volumes = append(volumes, map[string]any{"name": v, "hostPath": map[string]any{"path": p}})
+	}
+	pod := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]any{
+			"name":      name,
+			"namespace": "kube-system",
+			"labels":    map[string]string{"component": name, "tier": "control-plane"},
+		},
+		"spec": map[string]any{
+			"hostNetwork": true,
+			"containers": []map[string]any{{
+				"name":            name,
+				"image":           image,
+				"imagePullPolicy": "IfNotPresent",
+				"command":         command,
+				"volumeMounts":    mounts,
+			}},
+			"volumes": volumes,
+		},
+	}
+	data, err := json.MarshalIndent(pod, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(c.manifestDir, 0o755); err != nil {
+		return err
+	}
+	tmp := filepath.Join(c.manifestDir, "."+name+".tmp")
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(c.manifestDir, name+".yaml"))
 }
 
 // kubeconfigs writes one kubeconfig per identity that talks to the API

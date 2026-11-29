@@ -19,6 +19,8 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
+	"net"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -27,6 +29,10 @@ import (
 	"github.com/madhank93/byo-k8s-x/internal/cluster"
 	"github.com/madhank93/byo-k8s-x/internal/runner"
 	"github.com/madhank93/byo-k8s-x/internal/stages"
+	authnv1 "k8s.io/api/authentication/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 )
 
@@ -76,17 +82,13 @@ type work struct {
 }
 
 // newWork installs the program and clears anything an earlier run left.
-// live picks the kubelet's real manifest directory; stages before etcd get a
-// scratch one, so nothing they write is ever run.
-func newWork(ctx context.Context, slug, bin string, live bool) (*work, error) {
+// Every stage writes manifests where the kubelet runs them: a program that
+// has grown past a stage brings its control plane up in that stage's run too.
+func newWork(ctx context.Context, slug, bin string) (*work, error) {
 	if err := node.Install(ctx, bin); err != nil {
 		return nil, err
 	}
-	w := &work{ctx: ctx, dir: baseDir + "/" + slug}
-	w.manifests = w.dir + "/manifests"
-	if live {
-		w.manifests = staticDir
-	}
+	w := &work{ctx: ctx, dir: baseDir + "/" + slug, manifests: staticDir}
 	if err := w.clean(); err != nil {
 		return nil, err
 	}
@@ -406,4 +408,163 @@ func parseKubeconfig(what string, data []byte) (*kubeconf, error) {
 		return nil, err
 	}
 	return kc, nil
+}
+
+// poll retries check until it returns nil or limit passes, and returns its
+// last error.
+func poll(limit time.Duration, check func() error) error {
+	deadline := time.Now().Add(limit)
+	for {
+		err := check()
+		if err == nil || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(time.Second)
+	}
+}
+
+// etcdCurl calls etcd's HTTP gateway from inside the node with a client
+// certificate from pki, and returns the response body.
+func (w *work) etcdCurl(host, clientCert, path, body string) (string, error) {
+	p := w.dir + "/pki/"
+	script := fmt.Sprintf(`curl -sS --max-time 5 --cacert %[1]setcd/ca.crt --cert %[1]s%[2]s.crt --key %[1]s%[2]s.key https://%[3]s:2379%[4]s`, p, clientCert, host, path)
+	if body != "" {
+		script += fmt.Sprintf(" -d %q", body)
+	}
+	res, err := node.Exec(w.ctx, 30*time.Second, "sh", "-c", script)
+	if err != nil {
+		return "", err
+	}
+	if res.ExitCode != 0 {
+		return "", fmt.Errorf("%s", strings.TrimSpace(res.Stderr))
+	}
+	return res.Stdout, nil
+}
+
+// waitEtcd waits for etcd to report itself healthy to its health-check
+// client.
+func (w *work) waitEtcd() error {
+	err := poll(2*time.Minute, func() error {
+		out, err := w.etcdCurl("127.0.0.1", "etcd/healthcheck-client", "/health", "")
+		if err != nil {
+			return err
+		}
+		if !strings.Contains(out, `"health":"true"`) {
+			return fmt.Errorf("/health answered %s", out)
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("etcd never became healthy at https://127.0.0.1:2379/health, asked with pki/etcd/healthcheck-client.crt: %v%s", err, w.podLogs("etcd"))
+	}
+	return nil
+}
+
+// podLogs is the kubelet's view of one static pod's container, for a
+// failure message: its state and the end of its log.
+func (w *work) podLogs(name string) string {
+	script := fmt.Sprintf(`id=$(crictl ps -a -q --name '^%[1]s$' | head -1); if [ -z "$id" ]; then echo "no %[1]s container has been started — is %[2]s/%[1]s.yaml a valid pod?"; journalctl -u kubelet --since '-3min' --no-pager | grep -i '%[1]s' | tail -5; else crictl ps -a --name '^%[1]s$' | head -3; crictl logs --tail 25 "$id" 2>&1; fi`, name, w.manifests)
+	res, err := node.Exec(w.ctx, 30*time.Second, "sh", "-c", script)
+	if err != nil {
+		return ""
+	}
+	return "\n" + name + " on node " + string(node) + ":\n" + tail(res.Stdout+res.Stderr)
+}
+
+// nodeDial connects to addr from inside the node, through a bash /dev/tcp
+// socket in a docker exec. The new control plane binds on the node's
+// network, which the host cannot always route to.
+func nodeDial(ctx context.Context, _, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.Command("docker", "exec", "-i", string(node), "bash", "-c",
+		fmt.Sprintf("exec 3<>/dev/tcp/%s/%s || exit 1; cat <&3 & exec cat >&3", host, port))
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return &execConn{Reader: out, in: in, cmd: cmd}, nil
+}
+
+// execConn is a net.Conn over a process's stdin and stdout.
+type execConn struct {
+	io.Reader
+	in  io.WriteCloser
+	cmd *exec.Cmd
+}
+
+func (c *execConn) Write(p []byte) (int, error) { return c.in.Write(p) }
+func (c *execConn) Close() error {
+	c.in.Close()
+	c.cmd.Process.Kill()
+	go c.cmd.Wait()
+	return nil
+}
+func (c *execConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (c *execConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (c *execConn) SetDeadline(time.Time) error      { return nil }
+func (c *execConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *execConn) SetWriteDeadline(time.Time) error { return nil }
+
+// restConfig is a client config for the new cluster as kc's user, dialling
+// through the node.
+func restConfig(kc *kubeconf) *rest.Config {
+	cfg := &rest.Config{
+		Host:        kc.server,
+		BearerToken: kc.token,
+		Dial:        nodeDial,
+		Timeout:     20 * time.Second,
+		TLSClientConfig: rest.TLSClientConfig{
+			CAData: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: kc.ca.Raw}),
+		},
+	}
+	if kc.cert != nil {
+		cfg.CertData = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: kc.cert.Raw})
+		der, _ := x509.MarshalPKCS8PrivateKey(kc.key)
+		cfg.KeyData = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	}
+	return cfg
+}
+
+// clientFor is a clientset for the new cluster as one of init's kubeconfigs.
+func (w *work) clientFor(file string) (*kubernetes.Clientset, error) {
+	kc, err := w.kubeconfig(file)
+	if err != nil {
+		return nil, err
+	}
+	return kubernetes.NewForConfig(restConfig(kc))
+}
+
+// whoami asks the API server who a client is.
+func whoami(ctx context.Context, cs kubernetes.Interface) (authnv1.UserInfo, error) {
+	r, err := cs.AuthenticationV1().SelfSubjectReviews().Create(ctx, &authnv1.SelfSubjectReview{}, metav1.CreateOptions{})
+	if err != nil {
+		return authnv1.UserInfo{}, err
+	}
+	return r.Status.UserInfo, nil
+}
+
+// waitAPI waits for the new API server to answer /readyz as admin.
+func (w *work) waitAPI() (*kubernetes.Clientset, error) {
+	cs, err := w.clientFor("admin.conf")
+	if err != nil {
+		return nil, err
+	}
+	err = poll(2*time.Minute, func() error {
+		_, err := cs.Discovery().RESTClient().Get().AbsPath("/readyz").DoRaw(w.ctx)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("the API server never answered /readyz at https://%s:6443 as admin.conf: %v%s", w.ip, err, w.podLogs("kube-apiserver"))
+	}
+	return cs, nil
 }
