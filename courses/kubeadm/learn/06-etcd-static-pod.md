@@ -30,8 +30,10 @@ The server and peer certificates name `localhost`, the node, `127.0.0.1`,
 - `--client-cert-auth=true` and `--trusted-ca-file` set to etcd-ca, so only
   a certificate etcd-ca signed gets in. (Setting `--trusted-ca-file` alone
   already turns client authentication on.)
-- `--data-dir` on a `hostPath` volume. A container's own filesystem goes away
-  with it; the kubelet restarting etcd must not mean an empty cluster.
+- `--data-dir` on a `hostPath` volume under `DIR` (kubeadm's default is
+  `/var/lib/etcd`; here everything init writes stays under `--dir`). A
+  container's own filesystem goes away with it; the kubelet restarting etcd
+  must not mean an empty cluster.
 - `imagePullPolicy: IfNotPresent` and `--etcd-image` as given: the image is on
   the node already.
 

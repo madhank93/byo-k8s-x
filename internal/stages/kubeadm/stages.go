@@ -422,6 +422,23 @@ func stageEtcd(ctx context.Context, _ *kube.Env, bin string) error {
 			}
 		}
 	}
+	for _, rel := range []string{"pki/etcd/server.crt", "pki/etcd/peer.crt"} {
+		c, err := w.cert(rel)
+		if err != nil {
+			return err
+		}
+		ips := ipStrings(c.IPAddresses)
+		for _, dns := range []string{"localhost", string(node)} {
+			if !slices.Contains(c.DNSNames, dns) {
+				return fmt.Errorf("%s has DNS names %v; it lacks %q", rel, c.DNSNames, dns)
+			}
+		}
+		for _, ip := range []string{"127.0.0.1", "::1", w.ip} {
+			if !slices.Contains(ips, ip) {
+				return fmt.Errorf("%s has IP addresses %v; it lacks %s", rel, ips, ip)
+			}
+		}
+	}
 	if m, err := w.sh(fmt.Sprintf("test -f %s/etcd.yaml && echo yes || true", w.manifests)); err != nil {
 		return err
 	} else if strings.TrimSpace(m) != "yes" {
@@ -471,6 +488,13 @@ func stageEtcd(ctx context.Context, _ *kube.Env, bin string) error {
 	}
 	if !strings.Contains(out, val) {
 		return fmt.Errorf("a key written before etcd's container was replaced is gone (%s); --data-dir must be a hostPath on the node", strings.TrimSpace(out))
+	}
+	// Under --dir, so teardown and reset remove it and no stage reads an
+	// earlier one's data.
+	if out, err := w.sh(fmt.Sprintf("find %q -type d -path '*/member/wal' | head -1", w.dir)); err != nil {
+		return err
+	} else if strings.TrimSpace(out) == "" {
+		return fmt.Errorf("etcd's data (member/wal) is not under --dir %s; everything init writes goes there", w.dir)
 	}
 	return nil
 }
