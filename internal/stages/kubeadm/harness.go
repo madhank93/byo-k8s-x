@@ -473,14 +473,16 @@ func (w *work) podLogs(name string) string {
 
 // nodeDial connects to addr from inside the node, through a bash /dev/tcp
 // socket in a docker exec. The new control plane binds on the node's
-// network, which the host cannot always route to.
+// network, which the host cannot always route to. Closing the connection
+// closes the exec's stdin, which ends both halves of the copy, so no session
+// outlives its connection.
 func nodeDial(ctx context.Context, _, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
 	}
 	cmd := exec.Command("docker", "exec", "-i", string(node), "bash", "-c",
-		fmt.Sprintf("exec 3<>/dev/tcp/%s/%s || exit 1; cat <&3 & exec cat >&3", host, port))
+		fmt.Sprintf("exec 3<>/dev/tcp/%s/%s || exit 1; cat <&3 & cat >&3; kill $!", host, port))
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -505,8 +507,11 @@ type execConn struct {
 func (c *execConn) Write(p []byte) (int, error) { return c.in.Write(p) }
 func (c *execConn) Close() error {
 	c.in.Close()
-	c.cmd.Process.Kill()
-	go c.cmd.Wait()
+	go func() {
+		t := time.AfterFunc(5*time.Second, func() { c.cmd.Process.Kill() })
+		c.cmd.Wait()
+		t.Stop()
+	}()
 	return nil
 }
 func (c *execConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }

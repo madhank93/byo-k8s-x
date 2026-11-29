@@ -89,6 +89,6 @@ entries:
 
   - slug: kubeadm
     name: Build your own cluster bootstrap
-    status: planned
+    status: shipped
     tier: the ecosystem
     blurb: PKI, static pods, bootstrap tokens — a control plane from nothing.
