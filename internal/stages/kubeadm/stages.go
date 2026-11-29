@@ -344,6 +344,9 @@ func stageKubeconfigs(ctx context.Context, _ *kube.Env, bin string) error {
 			return fmt.Errorf("%s's certificate-authority-data is not pki/ca.crt", id.file)
 		}
 		what := id.file + "'s client certificate"
+		if kc.cert == nil {
+			return fmt.Errorf("%s authenticates with a token; each of init's kubeconfigs carries a client certificate the CA signed", id.file)
+		}
 		if err := wantSignedBy(what, kc.cert, ca, "pki/ca.crt"); err != nil {
 			return err
 		}
@@ -1290,6 +1293,9 @@ func (w *work) certOrKubeconfig(rel string) (*x509.Certificate, error) {
 		kc, err := w.kubeconfig(rel)
 		if err != nil {
 			return nil, err
+		}
+		if kc.cert == nil {
+			return nil, fmt.Errorf("%s authenticates with a token, not a client certificate", rel)
 		}
 		return kc.cert, nil
 	}
