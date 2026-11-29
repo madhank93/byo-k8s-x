@@ -403,24 +403,34 @@ func discover(server, id, secret, pin string) (caPEM []byte, apiServer string, e
 	insecure := &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 	}}
-	resp, err := insecure.Get(server + "/api/v1/namespaces/kube-public/configmaps/cluster-info")
-	if err != nil {
-		return nil, "", err
-	}
-	defer resp.Body.Close()
-	var cm struct {
-		Data map[string]string `json:"data"`
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, "", fmt.Errorf("read cluster-info: %s", resp.Status)
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&cm); err != nil {
-		return nil, "", err
-	}
-	kc := cm.Data["kubeconfig"]
-	sig, ok := cm.Data["jws-kubeconfig-"+id]
-	if !ok {
-		return nil, "", fmt.Errorf("cluster-info is not signed with token %s", id)
+	// The controller manager signs cluster-info for a new token shortly
+	// after the token is made, so an unsigned one is worth waiting for.
+	var kc, sig string
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(time.Second) {
+		var cm struct {
+			Data map[string]string `json:"data"`
+		}
+		resp, err := insecure.Get(server + "/api/v1/namespaces/kube-public/configmaps/cluster-info")
+		if err != nil {
+			return nil, "", err
+		}
+		if resp.StatusCode == http.StatusOK {
+			err = json.NewDecoder(resp.Body).Decode(&cm)
+		} else {
+			err = fmt.Errorf("read cluster-info: %s", resp.Status)
+		}
+		resp.Body.Close()
+		if err != nil {
+			return nil, "", err
+		}
+		var ok bool
+		kc = cm.Data["kubeconfig"]
+		if sig, ok = cm.Data["jws-kubeconfig-"+id]; ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			return nil, "", fmt.Errorf("cluster-info is not signed with token %s", id)
+		}
 	}
 	// A detached JWS: header..signature, the payload being the kubeconfig.
 	header, mac, ok := strings.Cut(sig, "..")

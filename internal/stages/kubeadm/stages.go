@@ -1195,6 +1195,11 @@ func stageNodeJoin(ctx context.Context, _ *kube.Env, bin string) error {
 	if err != nil {
 		return err
 	}
+	// Wait for the signature, so a join refused below is refused for the
+	// reason the stage means and not because the signer had not run yet.
+	if err := w.waitSigned(tok); err != nil {
+		return err
+	}
 	pin, err := w.caPin()
 	if err != nil {
 		return err
@@ -1439,4 +1444,24 @@ func lines(s string) []string {
 		}
 	}
 	return out
+}
+
+// waitSigned waits for cluster-info to carry the controller manager's
+// signature for a token.
+func (w *work) waitSigned(tok string) error {
+	id := tokenPattern.FindStringSubmatch(tok)[1]
+	anon, err := w.anonymous()
+	if err != nil {
+		return err
+	}
+	return poll(time.Minute, func() error {
+		cm, err := anon.CoreV1().ConfigMaps("kube-public").Get(w.ctx, "cluster-info", metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if _, ok := cm.Data["jws-kubeconfig-"+id]; !ok {
+			return fmt.Errorf("cluster-info was never signed with token %s", id)
+		}
+		return nil
+	})
 }
