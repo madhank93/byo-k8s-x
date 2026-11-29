@@ -1303,8 +1303,8 @@ func (w *work) certOrKubeconfig(rel string) (*x509.Certificate, error) {
 }
 
 // stageCertRenewal — certs renew reissues every leaf and kubeconfig from the
-// same CAs, a new serial and a new year each, same subject, names and
-// usages, and admin.conf keeps working.
+// same CAs, a new serial and a new year from now each, same subject, names
+// and usages, and admin.conf keeps working.
 func stageCertRenewal(ctx context.Context, _ *kube.Env, bin string) error {
 	w, _, err := up(ctx, "cert-renewal", bin)
 	if err != nil {
@@ -1350,6 +1350,12 @@ func stageCertRenewal(ctx context.Context, _ *kube.Env, bin string) error {
 		}
 		if !now.NotBefore.After(old.NotBefore) {
 			return fmt.Errorf("%s is valid from %s after renewal, no later than before", rel, now.NotBefore)
+		}
+		if !now.NotAfter.After(old.NotAfter) {
+			return fmt.Errorf("%s expires %s after renewal, no later than before; renewal is a new year from now", rel, now.NotAfter.Format(time.RFC3339))
+		}
+		if err := wantValidNow(rel+" after renewal", now, year); err != nil {
+			return err
 		}
 		if now.Subject.String() != old.Subject.String() ||
 			!slices.Equal(now.DNSNames, old.DNSNames) ||
