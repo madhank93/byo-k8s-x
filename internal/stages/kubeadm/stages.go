@@ -83,12 +83,12 @@ func (w *work) wantCA(rel, cn string) (*x509.Certificate, error) {
 
 // stageCA — init creates pki/ca.crt and pki/ca.key, a ten-year self-signed
 // CA, and a second init keeps the one already there.
-func stageCA(ctx context.Context, _ *kube.Env, bin string) error {
+func stageCA(ctx context.Context, _ *kube.Env, bin string) (err error) {
 	w, err := newWork(ctx, "ca", bin)
 	if err != nil {
 		return err
 	}
-	defer w.close()
+	defer w.close(&err)
 
 	if _, err := w.init(); err != nil {
 		return err
@@ -165,12 +165,12 @@ func ipStrings(ips []net.IP) []string {
 // carries every name the API server is dialled by: the kubernetes Service's
 // DNS names and first address, the node's name and address, and the extras
 // asked for. A second init keeps it.
-func stageServingCerts(ctx context.Context, _ *kube.Env, bin string) error {
+func stageServingCerts(ctx context.Context, _ *kube.Env, bin string) (err error) {
 	w, err := newWork(ctx, "serving-certs", bin)
 	if err != nil {
 		return err
 	}
-	defer w.close()
+	defer w.close(&err)
 
 	if _, err := w.init(); err != nil {
 		return err
@@ -221,12 +221,12 @@ func stageServingCerts(ctx context.Context, _ *kube.Env, bin string) error {
 // stageClientCerts — the API server's client certificates: one for talking
 // to kubelets, in the cluster-admins group, and one for the front proxy,
 // signed by a CA of its own that the cluster CA has no part in.
-func stageClientCerts(ctx context.Context, _ *kube.Env, bin string) error {
+func stageClientCerts(ctx context.Context, _ *kube.Env, bin string) (err error) {
 	w, err := newWork(ctx, "client-certs", bin)
 	if err != nil {
 		return err
 	}
-	defer w.close()
+	defer w.close(&err)
 
 	if _, err := w.init(); err != nil {
 		return err
@@ -261,12 +261,12 @@ func stageClientCerts(ctx context.Context, _ *kube.Env, bin string) error {
 
 // stageSAKeys — pki/sa.key and pki/sa.pub, the pair service account tokens
 // are signed and checked with, kept across a second init.
-func stageSAKeys(ctx context.Context, _ *kube.Env, bin string) error {
+func stageSAKeys(ctx context.Context, _ *kube.Env, bin string) (err error) {
 	w, err := newWork(ctx, "sa-keys", bin)
 	if err != nil {
 		return err
 	}
-	defer w.close()
+	defer w.close(&err)
 
 	if _, err := w.init(); err != nil {
 		return err
@@ -321,12 +321,12 @@ var identities = []struct{ file, cn, org string }{
 // stageKubeconfigs — a kubeconfig per identity, each pointing at the
 // advertised address, trusting the cluster CA, and carrying a client
 // certificate the CA signed for that user and group.
-func stageKubeconfigs(ctx context.Context, _ *kube.Env, bin string) error {
+func stageKubeconfigs(ctx context.Context, _ *kube.Env, bin string) (err error) {
 	w, err := newWork(ctx, "kubeconfigs", bin)
 	if err != nil {
 		return err
 	}
-	defer w.close()
+	defer w.close(&err)
 
 	if _, err := w.init(); err != nil {
 		return err
@@ -386,12 +386,12 @@ func stageKubeconfigs(ctx context.Context, _ *kube.Env, bin string) error {
 // kubelet runs: TLS on 2379 for loopback and the node's address, client
 // certificates required and only etcd-ca's accepted, data on the node so it
 // survives the container.
-func stageEtcd(ctx context.Context, _ *kube.Env, bin string) error {
+func stageEtcd(ctx context.Context, _ *kube.Env, bin string) (err error) {
 	w, err := newWork(ctx, "etcd-static-pod", bin)
 	if err != nil {
 		return err
 	}
-	defer w.close()
+	defer w.close(&err)
 
 	if _, err := w.init(); err != nil {
 		return err
@@ -503,12 +503,12 @@ func stageEtcd(ctx context.Context, _ *kube.Env, bin string) error {
 // pki/apiserver.crt, storing in this node's etcd, admin.conf's group bound
 // to cluster-admin, service account tokens signed with sa.key, and
 // identities asserted by the front proxy believed.
-func stageAPIServer(ctx context.Context, _ *kube.Env, bin string) error {
+func stageAPIServer(ctx context.Context, _ *kube.Env, bin string) (err error) {
 	w, err := newWork(ctx, "apiserver-static-pod", bin)
 	if err != nil {
 		return err
 	}
-	defer w.close()
+	defer w.close(&err)
 
 	if _, err := w.init(); err != nil {
 		return err
@@ -665,12 +665,12 @@ func up(ctx context.Context, slug, bin string) (*work, *kubernetes.Clientset, er
 		return nil, nil, err
 	}
 	if _, err := w.init(); err != nil {
-		w.close()
+		w.close(&err)
 		return nil, nil, err
 	}
 	cs, err := w.waitAPI()
 	if err != nil {
-		w.close()
+		w.close(&err)
 		return nil, nil, err
 	}
 	return w, cs, nil
@@ -699,12 +699,12 @@ func (w *work) waitLeader(cs kubernetes.Interface, name string) error {
 // stageControllerManager — the controller manager as a static pod, leading,
 // running each controller as its own service account, publishing the CA
 // into every namespace, and turning a Deployment into pods.
-func stageControllerManager(ctx context.Context, _ *kube.Env, bin string) error {
+func stageControllerManager(ctx context.Context, _ *kube.Env, bin string) (err error) {
 	w, cs, err := up(ctx, "controller-manager", bin)
 	if err != nil {
 		return err
 	}
-	defer w.close()
+	defer w.close(&err)
 
 	if err := w.waitLeader(cs, "kube-controller-manager"); err != nil {
 		return err
@@ -798,12 +798,12 @@ func fakeNode(ctx context.Context, cs kubernetes.Interface, name string) error {
 
 // stageScheduler — the scheduler as a static pod, leading, and binding a
 // pod to the only node there is.
-func stageScheduler(ctx context.Context, _ *kube.Env, bin string) error {
+func stageScheduler(ctx context.Context, _ *kube.Env, bin string) (err error) {
 	w, cs, err := up(ctx, "scheduler", bin)
 	if err != nil {
 		return err
 	}
-	defer w.close()
+	defer w.close(&err)
 
 	if err := w.waitLeader(cs, "kube-scheduler"); err != nil {
 		return err
@@ -903,12 +903,12 @@ func (w *work) tokenClient(token string) (*kubernetes.Clientset, error) {
 // stageBootstrapToken — `token create` stores a bootstrap token Secret the
 // API server authenticates, in the groups a joining node needs, and which
 // stops working when it expires.
-func stageBootstrapToken(ctx context.Context, _ *kube.Env, bin string) error {
+func stageBootstrapToken(ctx context.Context, _ *kube.Env, bin string) (err error) {
 	w, cs, err := up(ctx, "bootstrap-token", bin)
 	if err != nil {
 		return err
 	}
-	defer w.close()
+	defer w.close(&err)
 
 	tok, err := w.tokenCreate()
 	if err != nil {
@@ -1025,12 +1025,12 @@ func nodeCSR(ctx context.Context, cs kubernetes.Interface, nodeName string) (str
 // stageCSRApproval — a bootstrap token may file a node client CSR, the
 // controller manager approves it without anyone asking, and signs it with
 // the cluster CA. The token may do nothing else.
-func stageCSRApproval(ctx context.Context, _ *kube.Env, bin string) error {
+func stageCSRApproval(ctx context.Context, _ *kube.Env, bin string) (err error) {
 	w, cs, err := up(ctx, "csr-approval", bin)
 	if err != nil {
 		return err
 	}
-	defer w.close()
+	defer w.close(&err)
 
 	tok, err := w.tokenCreate()
 	if err != nil {
@@ -1116,12 +1116,12 @@ func verifyJWS(sig, content, secret string) bool {
 // cluster's address and CA, readable with no credentials, signed by the
 // controller manager with every bootstrap token, and nothing else in
 // kube-public is readable that way.
-func stageClusterInfo(ctx context.Context, _ *kube.Env, bin string) error {
+func stageClusterInfo(ctx context.Context, _ *kube.Env, bin string) (err error) {
 	w, cs, err := up(ctx, "cluster-info", bin)
 	if err != nil {
 		return err
 	}
-	defer w.close()
+	defer w.close(&err)
 
 	tok, err := w.tokenCreate()
 	if err != nil {
@@ -1247,12 +1247,12 @@ func (w *work) wantJoined(dir, nodeName string) error {
 // stageNodeJoin — join finds the cluster with a token and a CA pin alone,
 // refuses a cluster whose CA or signature does not match, and comes away
 // with a kubelet.conf of the node's own.
-func stageNodeJoin(ctx context.Context, _ *kube.Env, bin string) error {
+func stageNodeJoin(ctx context.Context, _ *kube.Env, bin string) (err error) {
 	w, _, err := up(ctx, "node-join", bin)
 	if err != nil {
 		return err
 	}
-	defer w.close()
+	defer w.close(&err)
 
 	tok, err := w.tokenCreate()
 	if err != nil {
@@ -1302,12 +1302,12 @@ func stageNodeJoin(ctx context.Context, _ *kube.Env, bin string) error {
 
 // stageJoinCommand — init's last line is a join command that works as
 // printed.
-func stageJoinCommand(ctx context.Context, _ *kube.Env, bin string) error {
+func stageJoinCommand(ctx context.Context, _ *kube.Env, bin string) (err error) {
 	w, err := newWork(ctx, "join-command", bin)
 	if err != nil {
 		return err
 	}
-	defer w.close()
+	defer w.close(&err)
 
 	res, err := w.init()
 	if err != nil {
@@ -1365,12 +1365,12 @@ func (w *work) certOrKubeconfig(rel string) (*x509.Certificate, error) {
 // stageCertRenewal — certs renew reissues every leaf and kubeconfig from the
 // same CAs, a new serial and a new year from now each, same subject, names
 // and usages, and admin.conf keeps working.
-func stageCertRenewal(ctx context.Context, _ *kube.Env, bin string) error {
+func stageCertRenewal(ctx context.Context, _ *kube.Env, bin string) (err error) {
 	w, _, err := up(ctx, "cert-renewal", bin)
 	if err != nil {
 		return err
 	}
-	defer w.close()
+	defer w.close(&err)
 
 	before := map[string]*x509.Certificate{}
 	for _, rel := range renewable {
@@ -1457,12 +1457,12 @@ func mustIssuer(w *work, rel string) *x509.Certificate {
 // stageReset — reset stops the control plane and removes everything init
 // made, and nothing else: not the node's own kubelet credentials, not other
 // files in the manifest directory. Twice is the same as once.
-func stageReset(ctx context.Context, _ *kube.Env, bin string) error {
+func stageReset(ctx context.Context, _ *kube.Env, bin string) (err error) {
 	w, _, err := up(ctx, "reset", bin)
 	if err != nil {
 		return err
 	}
-	defer w.close()
+	defer w.close(&err)
 
 	decoy := w.manifests + "/.byok8s-decoy"
 	if err := node.WriteFile(ctx, decoy, []byte("not reset's\n"), 0o644); err != nil {

@@ -69,8 +69,17 @@ const (
 	extraIP     = "203.0.113.7"
 )
 
-// manifestFiles are the only files the harness ever removes from staticDir.
-var manifestFiles = []string{"etcd.yaml", "kube-apiserver.yaml", "kube-controller-manager.yaml", "kube-scheduler.yaml"}
+// manifestFiles are the only files the harness ever removes from staticDir:
+// the control plane's manifests, under any name the kubelet reads.
+var manifestFiles = func() []string {
+	var out []string
+	for _, pod := range []string{"etcd", "kube-apiserver", "kube-controller-manager", "kube-scheduler"} {
+		for _, ext := range []string{".yaml", ".yml", ".json"} {
+			out = append(out, pod+ext)
+		}
+	}
+	return out
+}()
 
 // work is one stage's fixtures: its --dir, where its manifests go, and the
 // facts about the node a bootstrap needs.
@@ -118,7 +127,17 @@ func newWork(ctx context.Context, slug, bin string) (*work, error) {
 	return w, nil
 }
 
-func (w *work) close() { w.clean() }
+// close tears the stage down on a context of its own, so a stage that ran
+// out of time still cleans up, and a failed teardown fails a stage that
+// otherwise passed.
+func (w *work) close(err *error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	w.ctx = ctx
+	if cerr := w.clean(); cerr != nil && *err == nil {
+		*err = fmt.Errorf("tearing the stage's control plane down: %w", cerr)
+	}
+}
 
 // clean removes the control plane's manifests, waits for the kubelet to stop
 // its pods, and deletes the stage's directory.
