@@ -3,18 +3,22 @@ package kubeadm
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	_ "crypto/sha512"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
+	"math/big"
 	"net"
 	"net/http"
+	"path"
 	"slices"
 	"strings"
 	"time"
@@ -505,6 +509,12 @@ func stageAPIServer(ctx context.Context, _ *kube.Env, bin string) error {
 		return fmt.Errorf("ClusterRoleBinding kubeadm:cluster-admins binds %q; expected cluster-admin", crb.RoleRef.Name)
 	}
 
+	if svc, err := cs.CoreV1().Services("default").Get(ctx, "kubernetes", metav1.GetOptions{}); err != nil {
+		return fmt.Errorf("no Service default/kubernetes: %v", err)
+	} else if svc.Spec.ClusterIP != serviceIP {
+		return fmt.Errorf("Service default/kubernetes has address %s; with --service-cidr %s it is %s, the address pki/apiserver.crt names — --service-cluster-ip-range must be the service CIDR", svc.Spec.ClusterIP, serviceCIDR, serviceIP)
+	}
+
 	// The API server stores in this etcd, not one of its own.
 	out, err := w.etcdCurl("127.0.0.1", "apiserver-etcd-client", "/v3/kv/range",
 		fmt.Sprintf(`{"key":%q}`, base64.StdEncoding.EncodeToString([]byte("/registry/clusterrolebindings/kubeadm:cluster-admins"))))
@@ -600,12 +610,25 @@ func wantJWTSignedBy(token string, w *work) error {
 	if err != nil {
 		return err
 	}
-	rk, ok := pub.(*rsa.PublicKey)
-	if !ok {
-		return nil
+	signed := []byte(parts[0] + "." + parts[1])
+	var ok bool
+	switch k := pub.(type) {
+	case *rsa.PublicKey:
+		sum := sha256.Sum256(signed)
+		ok = rsa.VerifyPKCS1v15(k, crypto.SHA256, sum[:], sig) == nil
+	case *ecdsa.PublicKey:
+		// ES256/384/512: r and s side by side, each the curve's size.
+		n := (k.Curve.Params().BitSize + 7) / 8
+		h := map[int]crypto.Hash{32: crypto.SHA256, 48: crypto.SHA384, 66: crypto.SHA512}[n]
+		if len(sig) == 2*n && h != 0 {
+			d := h.New()
+			d.Write(signed)
+			ok = ecdsa.Verify(k, d.Sum(nil), new(big.Int).SetBytes(sig[:n]), new(big.Int).SetBytes(sig[n:]))
+		}
+	default:
+		return fmt.Errorf("pki/sa.pub is a %T key; the API server signs service account tokens with RSA or ECDSA", pub)
 	}
-	sum := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
-	if err := rsa.VerifyPKCS1v15(rk, crypto.SHA256, sum[:], sig); err != nil {
+	if !ok {
 		return fmt.Errorf("the API server's service account tokens do not verify against pki/sa.pub; --service-account-signing-key-file must be pki/sa.key")
 	}
 	return nil
@@ -775,7 +798,13 @@ func stageScheduler(ctx context.Context, _ *kube.Env, bin string) error {
 	}
 
 	// The scheduler is system:kube-scheduler, not an admin: taking the
-	// admins' binding away must not stop it.
+	// admins' binding away must not stop it. super-admin.conf would survive
+	// that, so the manifest must name scheduler.conf too.
+	if kc, err := w.podFlag("kube-scheduler", "--kubeconfig"); err != nil {
+		return err
+	} else if path.Base(kc) != "scheduler.conf" {
+		return fmt.Errorf("kube-scheduler runs with --kubeconfig=%s; it must be scheduler.conf, system:kube-scheduler's own", kc)
+	}
 	sa, err := w.clientFor("super-admin.conf")
 	if err != nil {
 		return err
@@ -997,9 +1026,16 @@ func stageCSRApproval(ctx context.Context, _ *kube.Env, bin string) error {
 		if err != nil {
 			return err
 		}
-		approved := false
+		approved, reason := false, ""
 		for _, c := range csr.Status.Conditions {
-			approved = approved || (c.Type == certv1.CertificateApproved && c.Status == corev1.ConditionTrue)
+			if c.Type == certv1.CertificateApproved && c.Status == corev1.ConditionTrue {
+				approved, reason = true, c.Reason
+			}
+		}
+		// AutoApproved is the reason kube-controller-manager's csrapproving
+		// controller gives; any other approval came from somewhere else.
+		if approved && reason != "AutoApproved" {
+			return fmt.Errorf("CSR %s was approved with reason %q, not by the controller manager (AutoApproved)", name, reason)
 		}
 		if !approved {
 			return fmt.Errorf("CSR %s from the bootstrap token was never approved; the controller manager auto-approves only for groups bound to ClusterRole system:certificates.k8s.io:certificatesigningrequests:nodeclient", name)

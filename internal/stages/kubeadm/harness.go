@@ -30,10 +30,12 @@ import (
 	"github.com/madhank93/byo-k8s-x/internal/runner"
 	"github.com/madhank93/byo-k8s-x/internal/stages"
 	authnv1 "k8s.io/api/authentication/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	"sigs.k8s.io/yaml"
 )
 
 // Stage is one gradable step, in the shape cmd/tester dispatches on.
@@ -408,6 +410,29 @@ func parseKubeconfig(what string, data []byte) (*kubeconf, error) {
 		return nil, err
 	}
 	return kc, nil
+}
+
+// podFlag is a flag's value in a static pod's first container, given as
+// --flag=value or --flag value.
+func (w *work) podFlag(pod, flag string) (string, error) {
+	data, err := node.ReadFile(w.ctx, w.manifests+"/"+pod+".yaml")
+	if err != nil {
+		return "", err
+	}
+	var p corev1.Pod
+	if err := yaml.Unmarshal([]byte(data), &p); err != nil || len(p.Spec.Containers) == 0 {
+		return "", fmt.Errorf("%s/%s.yaml is not a pod with a container: %v", w.manifests, pod, err)
+	}
+	argv := append(p.Spec.Containers[0].Command, p.Spec.Containers[0].Args...)
+	for i, a := range argv {
+		if v, ok := strings.CutPrefix(a, flag+"="); ok {
+			return v, nil
+		}
+		if a == flag && i+1 < len(argv) {
+			return argv[i+1], nil
+		}
+	}
+	return "", fmt.Errorf("%s/%s.yaml's container passes no %s", w.manifests, pod, flag)
 }
 
 // poll retries check until it returns nil or limit passes, and returns its
