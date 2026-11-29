@@ -1,3 +1,5 @@
+//go:build linux
+
 // Your CSI driver.
 //
 // This one file grows for the whole course. It is built for Linux and run as
