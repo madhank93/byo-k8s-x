@@ -1002,7 +1002,9 @@ func (w *work) start(args ...string) (*running, error) {
 // stop stops the container's runtime and requires the probe gone with it.
 func (w *work) stop(c *running) error {
 	c.p.Stop(5 * time.Second)
-	if _, err := w.sh(fmt.Sprintf(`test ! -d /proc/%s`, c.pid)); err != nil {
+	// The runtime can exit while the probe still tears down its mount namespace
+	// or waits as a zombie for the node's init; a real survivor sleeps an hour.
+	if _, err := w.sh(fmt.Sprintf(`for i in $(seq 300); do [ -d /proc/%s ] || exit 0; sleep 0.1; done; exit 1`, c.pid)); err != nil {
 		return fmt.Errorf("the container's process %s outlived the runtime being stopped", c.pid)
 	}
 	return nil
