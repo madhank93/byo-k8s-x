@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/madhank93/byo-k8s-x/internal/kube"
+	"github.com/madhank93/byo-k8s-x/internal/runner"
 )
 
 func init() {
@@ -206,7 +207,7 @@ func kubectlWatch(ctx context.Context, k *kubectl) error {
 	if err != nil {
 		return err
 	}
-	var stderr strings.Builder
+	var stderr runner.Capped // read while kubectl still writes it
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start kubectl get --watch: %w", err)
