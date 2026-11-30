@@ -523,13 +523,17 @@ func stageScaleSubresource(ctx context.Context, env *kube.Env, bin string) error
 	}
 	// A fixed total spread over however many pods run: the load a real
 	// service sees, so the replica count settles where total/target says.
-	total := int64(150)
-	r.metrics.setCPU(func(pod string, n int) (int64, bool) {
-		if len(pod) > 6 && pod[:6] == "batch-" {
-			return 75, true
-		}
-		return total / int64(n), true
-	})
+	// The metrics server calls this closure from its own goroutines, so a new
+	// total is a new closure rather than a write to a captured variable.
+	spread := func(total int64) {
+		r.metrics.setCPU(func(pod string, n int) (int64, bool) {
+			if len(pod) > 6 && pod[:6] == "batch-" {
+				return 75, true
+			}
+			return total / int64(n), true
+		})
+	}
+	spread(150)
 	if err := r.autoscaler(ctx, "web", "Deployment", "apps/v1", "web", 1, 4, pinned, cpuMetric(50)); err != nil {
 		return err
 	}
@@ -573,7 +577,7 @@ func stageScaleSubresource(ctx context.Context, env *kube.Env, bin string) error
 		return fmt.Errorf("%w (spec.replicas is %d) — a Workload is no Deployment: write its scale subresource, which every scalable kind has\nthe program said:\n%s", err, spec, tail(r.proc.Stdout()+r.proc.Stderr()))
 	}
 
-	total = 30
+	spread(30)
 	if err := replicas(2); err != nil {
 		return fmt.Errorf("30m of load against 25m per pod wants 2 pods: %w", err)
 	}
@@ -692,8 +696,11 @@ func stageCustomMetrics(ctx context.Context, env *kube.Env, bin string) error {
 	if _, err := r.workload(ctx, "front", 2, nil); err != nil {
 		return err
 	}
-	rps := int64(30000)
-	r.metrics.setPodMetric("requests_per_second", func(pod string) (int64, bool) { return rps, len(pod) > 4 && pod[:4] == "rps-" })
+	// A closure per value: the metrics server reads it from its own goroutines.
+	setRPS := func(rps int64) {
+		r.metrics.setPodMetric("requests_per_second", func(pod string) (int64, bool) { return rps, len(pod) > 4 && pod[:4] == "rps-" })
+	}
+	setRPS(30000)
 	r.metrics.setObject("services/front/hits", 250000)
 
 	if err := r.toWorkload(ctx, "rps", "rps", 1, 10, pinned, podsMetric("requests_per_second", "10")); err != nil {
@@ -712,8 +719,7 @@ func stageCustomMetrics(ctx context.Context, env *kube.Env, bin string) error {
 	if err := r.expectDesired(ctx, "front", 5, "Service front's hits is 250 against a target value of 100: ceil(2 pods × 2.5) = 5"); err != nil {
 		return err
 	}
-	rps = 15000
-	r.metrics.setPodMetric("requests_per_second", func(pod string) (int64, bool) { return rps, len(pod) > 4 && pod[:4] == "rps-" })
+	setRPS(15000)
 	return r.expectDesired(ctx, "rps", 6, "an average of 15 against 10: ceil(4 × 1.5) = 6")
 }
 

@@ -98,7 +98,7 @@ func groupSignal(cmd *exec.Cmd) func(syscall.Signal) error {
 // capture runs cmd to completion, calling cancel when its context ends, and
 // returns what it printed and how it exited.
 func capture(cmd *exec.Cmd, cancel func() error) (*Result, error) {
-	var stdout, stderr capped
+	var stdout, stderr Capped
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	cmd.Cancel = cancel
 	// A grandchild can inherit our pipes and outlive the program; without a
@@ -126,15 +126,16 @@ func asExitError(err error, target **exec.ExitError) bool {
 	return false
 }
 
-// capped is an io.Writer that stops storing after MaxOutput but keeps
+// Capped is an io.Writer that stops storing after MaxOutput but keeps
 // reporting full writes, so the program never sees a short write or a closed
-// pipe because the harness stopped listening.
-type capped struct {
+// pipe because the harness stopped listening. It is safe for concurrent
+// writers and for reading while they write.
+type Capped struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
 }
 
-func (c *capped) Write(p []byte) (int, error) {
+func (c *Capped) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if room := MaxOutput - c.buf.Len(); room > 0 {
@@ -147,7 +148,7 @@ func (c *capped) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (c *capped) String() string {
+func (c *Capped) String() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.buf.String()
@@ -160,8 +161,8 @@ func (c *capped) String() string {
 // where the program's exit is the whole answer.
 type Process struct {
 	cmd    *exec.Cmd
-	stdout *capped
-	stderr *capped
+	stdout *Capped
+	stderr *Capped
 	done   chan error
 	cancel context.CancelFunc
 	signal func(syscall.Signal) error
@@ -186,7 +187,7 @@ func Start(ctx context.Context, bin string, env []string, args ...string) (*Proc
 // start launches cmd as a supervised Process; signal is how Stop and Kill
 // reach every process the program started.
 func start(cmd *exec.Cmd, cancel context.CancelFunc, signal func(syscall.Signal) error) (*Process, error) {
-	p := &Process{cmd: cmd, stdout: &capped{}, stderr: &capped{}, done: make(chan error, 1), cancel: cancel, signal: signal}
+	p := &Process{cmd: cmd, stdout: &Capped{}, stderr: &Capped{}, done: make(chan error, 1), cancel: cancel, signal: signal}
 	cmd.Stdout, cmd.Stderr = p.stdout, p.stderr
 	cmd.Cancel = func() error { return signal(syscall.SIGKILL) }
 	cmd.WaitDelay = 3 * time.Second
