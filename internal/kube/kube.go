@@ -163,14 +163,21 @@ func sweepGraderAPIs(ctx context.Context, cs kubernetes.Interface, cfg *rest.Con
 		_, labelled := a.GetLabels()[GraderAPILabel]
 		nsGone := false
 		if svcNS != "" {
-			_, err := cs.CoreV1().Namespaces().Get(ctx, svcNS, metav1.GetOptions{})
-			nsGone = apierrors.IsNotFound(err)
+			// A Terminating namespace counts as gone: its unavailable API stalls finalization.
+			n, err := cs.CoreV1().Namespaces().Get(ctx, svcNS, metav1.GetOptions{})
+			nsGone = apierrors.IsNotFound(err) || (err == nil && n.DeletionTimestamp != nil)
 		}
 		if !sweepable(svcNS, labelled, course, nsGone) {
 			continue
 		}
 		name := a.GetName()
-		if err := r.Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		// The UID precondition spares a same-name APIService registered after the list.
+		uid := a.GetUID()
+		err := r.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
+		if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+			continue
+		}
+		if err != nil {
 			return fmt.Errorf("delete orphaned APIService %s: %w", name, err)
 		}
 		if err := WaitFor(ctx, "orphaned APIService "+name+" to go", func(ctx context.Context) (bool, error) {
