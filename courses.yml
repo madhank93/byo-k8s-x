@@ -53,7 +53,7 @@ entries:
 
   - slug: cni
     name: Build your own CNI plugin
-    status: planned
+    status: shipped
     tier: the node plane
     blurb: veth pairs, IPAM, routes, and an overlay across nodes.
 
@@ -77,13 +77,13 @@ entries:
 
   - slug: csi
     name: Build your own CSI driver
-    status: planned
+    status: shipped
     tier: the ecosystem
     blurb: Provision a volume, stage it, publish it into a pod.
 
   - slug: hpa
     name: Build your own metrics server and HPA
-    status: planned
+    status: shipped
     tier: the ecosystem
     blurb: Scrape the kubelet, serve metrics.k8s.io, then do the scaling maths.
 

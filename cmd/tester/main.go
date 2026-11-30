@@ -26,8 +26,11 @@ import (
 	"github.com/madhank93/byo-k8s-x/internal/runner"
 	"github.com/madhank93/byo-k8s-x/internal/stages"
 	apiserverstages "github.com/madhank93/byo-k8s-x/internal/stages/apiserver"
+	cnistages "github.com/madhank93/byo-k8s-x/internal/stages/cni"
 	controllerstages "github.com/madhank93/byo-k8s-x/internal/stages/controller"
+	csistages "github.com/madhank93/byo-k8s-x/internal/stages/csi"
 	helmstages "github.com/madhank93/byo-k8s-x/internal/stages/helm"
+	hpastages "github.com/madhank93/byo-k8s-x/internal/stages/hpa"
 	kubectlstages "github.com/madhank93/byo-k8s-x/internal/stages/kubectl"
 	kubeletstages "github.com/madhank93/byo-k8s-x/internal/stages/kubelet"
 	kustomizestages "github.com/madhank93/byo-k8s-x/internal/stages/kustomize"
@@ -61,6 +64,9 @@ var courses = map[string]course{
 	"kustomize":  {lookup: kustomizestages.Lookup},
 	"runtime":    {lookup: runtimestages.Lookup, node: true},
 	"kubelet":    {lookup: kubeletstages.Lookup, cluster: true, node: true},
+	"cni":        {lookup: cnistages.Lookup, cluster: true, node: true},
+	"csi":        {lookup: csistages.Lookup, cluster: true, node: true},
+	"hpa":        {lookup: hpastages.Lookup, cluster: true},
 }
 
 type testCase struct {
