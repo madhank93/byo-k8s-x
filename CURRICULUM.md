@@ -210,14 +210,13 @@ protocol to a network containerd uses for a real pod.
 `check` · `conflist` · `portmap` · `bandwidth` · `hostport-cleanup` ·
 `node-routes` · `vxlan` · `netpol-lite` · `kubelet-drives-it`
 
-### `kube-proxy` — Build your own kube-proxy · 20 stages
+### [x] `kube-proxy` — Build your own kube-proxy · 19 stages
 
-`watch-services` · `watch-endpointslices` · `nft-tables` · `clusterip-dnat` ·
-`probability` · `session-affinity` · `masquerade` · `nodeport` ·
-`external-traffic-policy` · `headless` · `named-ports` · `udp` ·
-`endpoint-removal` · `terminating-endpoints` · `topology-hints` ·
-`loadbalancer` · `incremental-sync` · `resync` · `metrics` ·
-`second-dataplane`
+`watch-services` · `watch-endpointslices` · `nft-table` · `clusterip` ·
+`load-balance` · `named-ports` · `no-endpoints` · `nodeport` · `masquerade` ·
+`session-affinity` · `terminating-endpoints` · `internal-traffic-policy` ·
+`external-traffic-policy` · `loadbalancer` · `health-check-node-port` · `udp` ·
+`partial-sync` · `cleanup` · `kube-proxy-parity`
 
 ---
 
