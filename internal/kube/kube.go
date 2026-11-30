@@ -101,7 +101,7 @@ func Begin(ctx context.Context, course, stage string, timeout time.Duration) (*E
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	ns := "bko-" + course + "-" + stage
 
-	if err := sweepGraderAPIs(ctx, cfg); err != nil {
+	if err := sweepGraderAPIs(ctx, cs, cfg, course); err != nil {
 		cancel()
 		return nil, nil, err
 	}
@@ -145,7 +145,7 @@ func reset(ctx context.Context, cs kubernetes.Interface, cfg *rest.Config, ns st
 // sweepGraderAPIs deletes course APIServices that are unavailable and older
 // than any check keeps one, so a killed run cannot wedge namespace deletion
 // for whatever runs next. A live one is Available within seconds of creation.
-func sweepGraderAPIs(ctx context.Context, cfg *rest.Config) error {
+func sweepGraderAPIs(ctx context.Context, cs kubernetes.Interface, cfg *rest.Config, course string) error {
 	dyn, err := dynamic.NewForConfig(cfg)
 	if err != nil {
 		return fmt.Errorf("dynamic client: %w", err)
@@ -156,17 +156,28 @@ func sweepGraderAPIs(ctx context.Context, cfg *rest.Config) error {
 		return fmt.Errorf("list APIServices: %w", err)
 	}
 	for _, a := range list.Items {
-		// A learner's own server registers itself without the label, but
-		// always behind a Service in a stage namespace.
-		svcNS, _, _ := unstructured.NestedString(a.Object, "spec", "service", "namespace")
-		if _, ok := a.GetLabels()[GraderAPILabel]; !ok && !strings.HasPrefix(svcNS, "bko-") {
-			continue
-		}
 		if time.Since(a.GetCreationTimestamp().Time) < 20*time.Second || apiAvailable(a.Object) {
 			continue
 		}
+		svcNS, _, _ := unstructured.NestedString(a.Object, "spec", "service", "namespace")
+		_, labelled := a.GetLabels()[GraderAPILabel]
+		nsGone := false
+		if svcNS != "" {
+			// A Terminating namespace counts as gone: its unavailable API stalls finalization.
+			n, err := cs.CoreV1().Namespaces().Get(ctx, svcNS, metav1.GetOptions{})
+			nsGone = apierrors.IsNotFound(err) || (err == nil && n.DeletionTimestamp != nil)
+		}
+		if !sweepable(svcNS, labelled, course, nsGone) {
+			continue
+		}
 		name := a.GetName()
-		if err := r.Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		// The UID precondition spares a same-name APIService registered after the list.
+		uid := a.GetUID()
+		err := r.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
+		if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+			continue
+		}
+		if err != nil {
 			return fmt.Errorf("delete orphaned APIService %s: %w", name, err)
 		}
 		if err := WaitFor(ctx, "orphaned APIService "+name+" to go", func(ctx context.Context) (bool, error) {
@@ -177,6 +188,16 @@ func sweepGraderAPIs(ctx context.Context, cfg *rest.Config) error {
 		}
 	}
 	return nil
+}
+
+// sweepable limits a course to APIServices behind its own stage namespaces or
+// behind a stage namespace that is gone; another course's may be unavailable
+// only because its server is still starting. A learner's server is unlabelled.
+func sweepable(svcNS string, labelled bool, course string, nsGone bool) bool {
+	if !labelled && !strings.HasPrefix(svcNS, "bko-") {
+		return false
+	}
+	return strings.HasPrefix(svcNS, "bko-"+course+"-") || nsGone
 }
 
 func apiAvailable(obj map[string]any) bool {
