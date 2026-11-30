@@ -441,11 +441,30 @@ func (f fixture) exec(ctx context.Context, pod string, cmd ...string) (string, e
 	if err != nil {
 		return "", err
 	}
-	var out bytes.Buffer
+	var out lockedBuffer
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	err = ex.StreamWithContext(ctx, remotecommand.StreamOptions{Stdout: &out, Stderr: &out})
 	return out.String(), err
+}
+
+// lockedBuffer is one buffer for two streams that client-go copies from
+// separate goroutines; a bare bytes.Buffer there races and loses output.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 // answers is what a batch of requests came back with.
