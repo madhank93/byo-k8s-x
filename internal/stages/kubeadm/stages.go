@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1293,6 +1294,14 @@ func stageNodeJoin(ctx context.Context, _ *kube.Env, bin string) (err error) {
 		return err
 	}
 
+	admin, err := w.clientFor("admin.conf")
+	if err != nil {
+		return err
+	}
+	failedBefore, err := authFailures(w.ctx, admin)
+	if err != nil {
+		return err
+	}
 	forged := tokenPattern.FindStringSubmatch(tok)[1] + "." + randToken(16)
 	res, dir, err = w.join("byok8s-forged", "--server", server, "--token", forged, "--discovery-token-ca-cert-hash", pin)
 	if err != nil {
@@ -1303,6 +1312,15 @@ func stageNodeJoin(ctx context.Context, _ *kube.Env, bin string) (err error) {
 	}
 	if err := w.wantNoKubeletConf(dir); err != nil {
 		return err
+	}
+	// A join that skips the signature check still fails here, but only once
+	// the API server has refused the forged token.
+	failedAfter, err := authFailures(w.ctx, admin)
+	if err != nil {
+		return err
+	}
+	if failedAfter > failedBefore {
+		return fmt.Errorf("join presented the forged token to the API server (%d failed authentication(s)); it must refuse once cluster-info's jws-kubeconfig-<token-id> signature does not verify with the token's secret, before sending the token anywhere", failedAfter-failedBefore)
 	}
 
 	res, dir, err = w.join("byok8s-joiner", "--server", server, "--token", tok, "--discovery-token-ca-cert-hash", pin)
@@ -1551,4 +1569,28 @@ func (w *work) waitSigned(tok string) error {
 		}
 		return nil
 	})
+}
+
+// authFailures is the API server's count of requests whose credentials it
+// refused: every authentication_attempts result but "success". A bad bearer
+// token is counted as "error", not "failure".
+func authFailures(ctx context.Context, cs *kubernetes.Clientset) (int, error) {
+	raw, err := cs.Discovery().RESTClient().Get().AbsPath("/metrics").DoRaw(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("read the API server's /metrics as admin.conf: %w", err)
+	}
+	total := 0
+	for _, line := range strings.Split(string(raw), "\n") {
+		rest, ok := strings.CutPrefix(line, "authentication_attempts{")
+		if !ok || strings.Contains(rest, `result="success"`) {
+			continue
+		}
+		_, v, _ := strings.Cut(rest, "} ")
+		n, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			return 0, fmt.Errorf("parse %q: %w", line, err)
+		}
+		total += int(n)
+	}
+	return total, nil
 }
