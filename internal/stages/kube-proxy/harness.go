@@ -441,11 +441,18 @@ func (f fixture) exec(ctx context.Context, pod string, cmd ...string) (string, e
 	if err != nil {
 		return "", err
 	}
-	var out bytes.Buffer
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	err = ex.StreamWithContext(ctx, remotecommand.StreamOptions{Stdout: &out, Stderr: &out})
-	return out.String(), err
+	// Every caller's command prints something and is safe to repeat, so a
+	// clean exit with no output is a dropped exec stream: retry once, then fail.
+	for range 2 {
+		var out bytes.Buffer
+		err = ex.StreamWithContext(ctx, remotecommand.StreamOptions{Stdout: &out, Stderr: &out})
+		if err != nil || strings.TrimSpace(out.String()) != "" {
+			return out.String(), err
+		}
+	}
+	return "", fmt.Errorf("exec %q in pod %s exited 0 twice but returned no output", strings.Join(cmd, " "), pod)
 }
 
 // answers is what a batch of requests came back with.

@@ -434,7 +434,7 @@ func stageEndpointChanges(ctx context.Context, env *kube.Env, bin string) error 
 	if a, err := await(ctx, 45*time.Second, batch, all("steady")); err != nil {
 		return fmt.Errorf("Service changes should send everything to pod steady while pod late is not ready: %v\n%s%s", err, a, said(p))
 	}
-	if _, err := f.exec(ctx, "late", "touch", "/tmp/ready"); err != nil {
+	if _, err := f.exec(ctx, "late", "sh", "-c", "touch /tmp/ready && echo ready"); err != nil {
 		return err
 	}
 	if a, err := await(ctx, 45*time.Second, batch, all("steady", "late")); err != nil {
