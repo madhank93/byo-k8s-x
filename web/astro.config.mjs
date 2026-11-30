@@ -7,7 +7,7 @@ import sitemap from '@astrojs/sitemap';
 const SITE = 'https://byok8s.madhan.app';
 const BASE = '/';
 const DESCRIPTION =
-	'Build your own kubectl in Go, one stage at a time, against a real kind cluster — with a concept note and a verified reference solution for every stage.';
+	'Build your own Kubernetes tooling in Go — kubectl to kubeadm, one stage at a time, against a real kind cluster, with a concept note and a verified reference for every stage.';
 
 export default defineConfig({
 	site: SITE,
@@ -48,7 +48,7 @@ export default defineConfig({
 					attrs: {
 						name: 'keywords',
 						content:
-							'kubectl, Kubernetes, client-go, build your own kubectl, Go, Golang, kind, discovery, RESTMapper, server-side apply, learn Kubernetes',
+							'Kubernetes, build your own Kubernetes, Go, Golang, client-go, kind, kubectl, controller, admission webhook, scheduler, kube-apiserver, kubelet, CNI, kube-proxy, Helm, kustomize, CSI, HPA, kubeadm, learn Kubernetes',
 					},
 				},
 			],

@@ -1,9 +1,9 @@
 ---
 title: byok8s
-description: Build your own kubectl in Go, one stage at a time, against a real kind cluster — with a concept note and a verified reference solution for every stage.
+description: Build your own Kubernetes tooling in Go — kubectl to kubeadm, one stage at a time, against a real kind cluster, with a concept note and a verified reference for every stage.
 template: splash
 hero:
-  tagline: Build your own kubectl in Go, one stage at a time — graded against a real Kubernetes cluster, not a fake client.
+  tagline: Build your own Kubernetes tooling in Go — kubectl to kubeadm, one stage at a time, graded against a real cluster.
   image:
     alt: byok8s
     file: ../../assets/byok8s.svg
@@ -24,15 +24,15 @@ import { COURSES } from '../../data/catalog';
 
 export const courseCount = Object.keys(COURSES).length;
 export const stageCount = Object.values(COURSES).reduce((n, c) => n + c.total, 0);
-export const kubectlStages = COURSES['kubectl'].total;
 
 ## What is byok8s?
 
-`byok8s` is a local course runner. You write one Go program and grow it across
-{kubectlStages} stages until it does what `kubectl` does — find the cluster, ask the server
-what it serves, resolve any resource through discovery and the RESTMapper,
-print tables, select, watch, apply with server-side apply, describe, and stream
-logs, exec and port-forward.
+`byok8s` is a local course runner. Each course is one Go program you grow,
+stage by stage, until it does what a piece of Kubernetes does: `kubectl` and a
+safe apply, a controller, an admission webhook and a scheduler, the apiserver
+itself, the node plane — a container runtime, the kubelet, a CNI plugin and
+kube-proxy — and the ecosystem around it: Helm, kustomize, a CSI driver, the
+metrics server and HPA, and a kubeadm-style bootstrap.
 
 Every stage is graded against a real [kind](https://kind.sigs.k8s.io/) cluster.
 Nothing inspects your source: the verdict is your program's exit code and
@@ -40,9 +40,9 @@ stdout, so any correct implementation passes.
 
 <CardGrid>
   <Card title={`${stageCount} stages, ${courseCount} courses`} icon="puzzle">
-    From "which server, as whom?" to port-forward, then a controller and an
-    admission webhook of your own — each stage adds one visible thing, and
-    running a stage re-verifies every stage before it.
+    From "which server, as whom?" in kubectl to a control plane bootstrapped
+    from nothing — each stage adds one visible thing, and running a stage
+    re-verifies every stage before it.
   </Card>
   <Card title="A real cluster" icon="rocket">
     Graded against kind, in an isolated namespace per stage. `create

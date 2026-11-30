@@ -24,9 +24,10 @@ policy and timeouts, reinvocation, certificate rotation, never gating your own
 namespace, evictions, deletes and exec, namespace teardown, and a
 ValidatingAdmissionPolicy that needs no webhook at all.
 
-The rest of the ladder — scheduler, apiserver, kubelet, CNI, kube-proxy and
-more — is written down in [CURRICULUM.md](CURRICULUM.md), with a stage list for
-each.
+The full ladder — fifteen courses and 319 stages, from safe-apply and the
+scheduler through the apiserver, the node plane (runtime, kubelet, CNI,
+kube-proxy) and the ecosystem (Helm, kustomize, CSI, HPA, kubeadm) — is in
+[CURRICULUM.md](CURRICULUM.md), with a stage list for each.
 
 ## Getting started
 
@@ -34,7 +35,7 @@ each.
 mise install          # go, kind, kubectl
 byok8s up             # create the local kind cluster
 byok8s doctor         # check everything is ready
-byok8s courses        # every course, shipped and planned
+byok8s courses        # every course
 byok8s list           # the stages of the course you are on
 byok8s learn          # the course primer — the background, before stage 1
 byok8s learn 1        # the concept note for stage 1 (-hints for the ladder)
@@ -64,7 +65,7 @@ Nothing inspects your source: any correct implementation passes.
 ## The teaching layer
 
 A stage says whether your program behaves; it never says why. That lives in
-`courses/kubectl/learn/` — a primer to read before stage 1, and one note per
+`courses/<course>/learn/` — a primer to read before stage 1, and one note per
 stage covering the core concept, the Go APIs it needs, a hint ladder
 scaled to the difficulty, and links to the primary sources. Hints stay behind
 `-hints`, because a hint you did not ask for is a spoiler.
@@ -96,7 +97,7 @@ mise run site             # and serve it locally
 ## Repo layout
 
 ```
-courses.yml               every course, shipped and planned
+courses.yml               every course
 CURRICULUM.md             the whole ladder, with a stage list per course
 courses/<course>/
   course.yml              the stage list
