@@ -1253,14 +1253,28 @@ func stageBind(ctx context.Context, env *kube.Env, bin string) error {
 
 // workerNodes lists the nodes a pod may be placed on, sorted by name: every
 // node that is not a control plane.
+// kindWorkers lists the kind cluster's own worker nodes. Node objects other
+// courses register (a learner's kubelet, a fake node) have no kind:// provider
+// ID and would skew any sizing done against them.
+func kindWorkers(ctx context.Context, env *kube.Env) (*corev1.NodeList, error) {
+	list, err := env.Client.CoreV1().Nodes().List(ctx, metav1.ListOptions{LabelSelector: "!node-role.kubernetes.io/control-plane"})
+	if err != nil {
+		return nil, fmt.Errorf("list worker nodes: %w", err)
+	}
+	list.Items = slices.DeleteFunc(list.Items, func(n corev1.Node) bool {
+		return !strings.HasPrefix(n.Spec.ProviderID, "kind://")
+	})
+	return list, nil
+}
+
 // workerAllocatable is the smallest worker's allocatable resources, which is
 // what a stage sizes its pods against. A request in whole cpus means one thing
 // on a laptop with sixteen of them and another on a CI runner with four, and
 // these stages assert on how many such pods a node can hold.
 func workerAllocatable(ctx context.Context, env *kube.Env) (corev1.ResourceList, error) {
-	list, err := env.Client.CoreV1().Nodes().List(ctx, metav1.ListOptions{LabelSelector: "!node-role.kubernetes.io/control-plane"})
+	list, err := kindWorkers(ctx, env)
 	if err != nil {
-		return nil, fmt.Errorf("list worker nodes: %w", err)
+		return nil, err
 	}
 	smallest := corev1.ResourceList{}
 	for _, n := range list.Items {
@@ -1282,9 +1296,9 @@ func workerAllocatable(ctx context.Context, env *kube.Env) (corev1.ResourceList,
 // counting how many pods fit sizes them against: allocatable alone counts room
 // that pods left by earlier stages, or earlier courses, still hold.
 func workerRoom(ctx context.Context, env *kube.Env) (corev1.ResourceList, error) {
-	list, err := env.Client.CoreV1().Nodes().List(ctx, metav1.ListOptions{LabelSelector: "!node-role.kubernetes.io/control-plane"})
+	list, err := kindWorkers(ctx, env)
 	if err != nil {
-		return nil, fmt.Errorf("list worker nodes: %w", err)
+		return nil, err
 	}
 	if len(list.Items) == 0 {
 		return nil, fmt.Errorf("the cluster has no worker nodes\n  fix: byok8s down && byok8s up")
@@ -1310,9 +1324,9 @@ func shareOfCPU(cpu apiresource.Quantity, percent int64) string {
 }
 
 func workerNodes(ctx context.Context, env *kube.Env) ([]string, error) {
-	list, err := env.Client.CoreV1().Nodes().List(ctx, metav1.ListOptions{LabelSelector: "!node-role.kubernetes.io/control-plane"})
+	list, err := kindWorkers(ctx, env)
 	if err != nil {
-		return nil, fmt.Errorf("list worker nodes: %w", err)
+		return nil, err
 	}
 	var names []string
 	for _, n := range list.Items {

@@ -47,7 +47,7 @@ entries:
 
   - slug: kubelet
     name: Build your own kubelet
-    status: planned
+    status: shipped
     tier: the node plane
     blurb: Register a node, run the pods assigned to it, report what happened.
 

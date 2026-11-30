@@ -185,15 +185,20 @@ Not yet built, and the target for a follow-on: `uts-ipc-ns` · `net-ns` ·
 `cri-status` · `cri-logs` · `cri-exec` · `kubelet-drives-it` — cgroups, the
 remaining namespaces, and the CRI a real kubelet can drive.
 
-### `kubelet` — Build your own kubelet · 28 stages
+### [x] `kubelet` — Build your own kubelet · 20 stages
 
-`node-register` · `node-status` · `node-lease` · `static-pod` ·
-`watch-assigned` · `cri-connect` · `sandbox` · `image-pull` ·
-`container-run` · `pod-status` · `restart-backoff` · `init-containers` ·
-`env-and-downward-api` · `configmap-volume` · `secret-volume` · `emptydir` ·
-`hostpath` · `projected-token` · `liveness-probe` · `readiness-probe` ·
-`startup-probe` · `graceful-delete` · `lifecycle-hooks` · `eviction` ·
-`garbage-collection` · `logs-api` · `exec-api` · `cni-invoke`
+A Node of its own on a kind worker, and the pods bound to it run through
+containerd, reported back, probed, and stopped gracefully.
+
+`node-register` · `node-status` · `node-lease` · `run-container` ·
+`pod-status` · `graceful-delete` · `restart-policy` · `init-containers` ·
+`env` · `volumes` · `config-volumes` · `service-account-token` ·
+`resources` · `liveness-probe` · `readiness-probe` · `lifecycle-hooks` ·
+`static-pod` · `reconcile` · `eviction` · `logs-api`
+
+Not yet built, and the target for a follow-on: `image-gc` ·
+`container-gc` · `exec-api` · `port-forward` — a kubelet that cleans up
+after itself and opens a stream into its containers.
 
 ### [x] `cni` — Build your own CNI plugin · 20 stages
 
