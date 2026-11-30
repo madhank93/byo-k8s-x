@@ -27,6 +27,7 @@ import (
 	"github.com/madhank93/byo-k8s-x/internal/stages"
 	apiserverstages "github.com/madhank93/byo-k8s-x/internal/stages/apiserver"
 	controllerstages "github.com/madhank93/byo-k8s-x/internal/stages/controller"
+	csistages "github.com/madhank93/byo-k8s-x/internal/stages/csi"
 	helmstages "github.com/madhank93/byo-k8s-x/internal/stages/helm"
 	hpastages "github.com/madhank93/byo-k8s-x/internal/stages/hpa"
 	kubectlstages "github.com/madhank93/byo-k8s-x/internal/stages/kubectl"
@@ -60,6 +61,7 @@ var courses = map[string]course{
 	"helm":       {lookup: helmstages.Lookup, cluster: true},
 	"kustomize":  {lookup: kustomizestages.Lookup},
 	"runtime":    {lookup: runtimestages.Lookup, node: true},
+	"csi":        {lookup: csistages.Lookup, cluster: true, node: true},
 	"hpa":        {lookup: hpastages.Lookup, cluster: true},
 }
 
