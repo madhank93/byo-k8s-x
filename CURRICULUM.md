@@ -256,14 +256,23 @@ cloned.
 `scale-subresource` · `stabilization` · `behavior-policies` ·
 `custom-metrics` · `external-metrics` · `multi-metric`
 
-### `kubeadm` — Build your own cluster bootstrap · 22 stages
+### [x] `kubeadm` — Build your own cluster bootstrap · 16 stages
+
+The PKI, the kubeconfigs and the four static pods, run by a kind worker's own
+kubelet as a second control plane beside the cluster's; then bootstrap
+tokens, signed cluster-info and the CSR flow a node joins with.
 
 `ca` · `serving-certs` · `client-certs` · `sa-keys` · `kubeconfigs` ·
 `etcd-static-pod` · `apiserver-static-pod` · `controller-manager` ·
-`scheduler` · `kubelet-config` · `bootstrap-token` · `csr-approval` ·
-`cluster-info` · `kube-proxy-addon` · `dns-addon` · `cni-install` ·
-`node-join` · `control-plane-join` · `upgrade` · `cert-renewal` · `reset` ·
-`smoke-test`
+`scheduler` · `bootstrap-token` · `csr-approval` · `cluster-info` ·
+`node-join` · `join-command` · `cert-renewal` · `reset`
+
+Left out because a kind cluster cannot grade them honestly: `kubelet-config`,
+`kube-proxy-addon`, `dns-addon` and `cni-install` need a kubelet joined to
+the new control plane to run anything (the node-plane courses cover them);
+`control-plane-join` needs a second etcd member on another node; `upgrade`
+needs a second set of control-plane images, and a kind node carries one.
+`smoke-test` is the scheduler stage's bound pod.
 
 ---
 
