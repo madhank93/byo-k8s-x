@@ -1,0 +1,56 @@
+slug: kubeadm
+name: Build your own cluster bootstrap
+language: go
+entrypoint: main.go
+# The program runs inside the third worker node and brings a second control
+# plane up there as static pods; see internal/stages/kubeadm.
+workers: 3
+stages:
+  - slug: ca
+    name: Make the cluster's root of trust
+    difficulty: medium
+  - slug: serving-certs
+    name: Sign the API server's serving certificate
+    difficulty: medium
+  - slug: client-certs
+    name: Client certificates and the front proxy
+    difficulty: medium
+  - slug: sa-keys
+    name: The service account signing key
+    difficulty: easy
+  - slug: kubeconfigs
+    name: A kubeconfig for every component
+    difficulty: medium
+  - slug: etcd-static-pod
+    name: Run etcd as a static pod
+    difficulty: hard
+  - slug: apiserver-static-pod
+    name: Run the API server
+    difficulty: hard
+  - slug: controller-manager
+    name: Run the controller manager
+    difficulty: medium
+  - slug: scheduler
+    name: Run the scheduler
+    difficulty: medium
+  - slug: bootstrap-token
+    name: Mint a bootstrap token
+    difficulty: medium
+  - slug: csr-approval
+    name: Let a new node get its certificate
+    difficulty: hard
+  - slug: cluster-info
+    name: Publish signed cluster-info
+    difficulty: hard
+  - slug: node-join
+    name: Join a node
+    difficulty: hard
+  - slug: join-command
+    name: Print the join command
+    difficulty: easy
+  - slug: cert-renewal
+    name: Renew the certificates
+    difficulty: medium
+  - slug: reset
+    name: Tear it all down
+    difficulty: medium
