@@ -31,9 +31,13 @@ kubeconfig and one node.
 
 ### [x] `kubectl` — Build your own kubectl · 30 stages
 
-Shipped. kubeconfig and contexts, discovery, the RESTMapper, typed and dynamic
-clients, printing, selectors, watch, delete, apply with server-side apply,
-patch, scale, describe, logs, exec, port-forward.
+`server-url` · `context-override` · `server-version` · `list-pods` ·
+`namespace-flag` · `table-output` · `age-column` · `output-json` ·
+`output-yaml` · `all-namespaces` · `get-by-name` · `api-resources` ·
+`rest-mapper` · `dynamic-client` · `output-wide` · `label-selector` ·
+`field-selector` · `sorted-output` · `watch` · `delete` · `create-from-file` ·
+`apply-ssa` · `apply-conflict` · `patch` · `scale` · `describe` ·
+`describe-events` · `logs` · `exec` · `port-forward`
 
 **Verified by** running your binary as a subprocess against a seeded namespace
 and asserting on its exit code and stdout.
