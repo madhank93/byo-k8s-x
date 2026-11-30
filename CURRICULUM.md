@@ -189,31 +189,38 @@ Not yet built, and the target for a follow-on: `uts-ipc-ns` · `net-ns` ·
 `cri-status` · `cri-logs` · `cri-exec` · `kubelet-drives-it` — cgroups, the
 remaining namespaces, and the CRI a real kubelet can drive.
 
-### `kubelet` — Build your own kubelet · 28 stages
+### [x] `kubelet` — Build your own kubelet · 20 stages
 
-`node-register` · `node-status` · `node-lease` · `static-pod` ·
-`watch-assigned` · `cri-connect` · `sandbox` · `image-pull` ·
-`container-run` · `pod-status` · `restart-backoff` · `init-containers` ·
-`env-and-downward-api` · `configmap-volume` · `secret-volume` · `emptydir` ·
-`hostpath` · `projected-token` · `liveness-probe` · `readiness-probe` ·
-`startup-probe` · `graceful-delete` · `lifecycle-hooks` · `eviction` ·
-`garbage-collection` · `logs-api` · `exec-api` · `cni-invoke`
+A Node of its own on a kind worker, and the pods bound to it run through
+containerd, reported back, probed, and stopped gracefully.
 
-### `cni` — Build your own CNI plugin · 20 stages
+`node-register` · `node-status` · `node-lease` · `run-container` ·
+`pod-status` · `graceful-delete` · `restart-policy` · `init-containers` ·
+`env` · `volumes` · `config-volumes` · `service-account-token` ·
+`resources` · `liveness-probe` · `readiness-probe` · `lifecycle-hooks` ·
+`static-pod` · `reconcile` · `eviction` · `logs-api`
+
+Not yet built, and the target for a follow-on: `image-gc` ·
+`container-gc` · `exec-api` · `port-forward` — a kubelet that cleans up
+after itself and opens a stream into its containers.
+
+### [x] `cni` — Build your own CNI plugin · 20 stages
+
+A plugin the harness invokes as a container runtime would, grown from the
+protocol to a network containerd uses for a real pod.
 
 `plugin-contract` · `version` · `netns` · `veth` · `ipam-static` ·
-`ipam-persist` · `routes` · `bridge` · `addressing` · `sysctls` · `del` ·
+`ipam-persist` · `routes` · `bridge` · `result` · `sysctls` · `del` ·
 `check` · `conflist` · `portmap` · `bandwidth` · `hostport-cleanup` ·
 `node-routes` · `vxlan` · `netpol-lite` · `kubelet-drives-it`
 
-### `kube-proxy` — Build your own kube-proxy · 20 stages
+### [x] `kube-proxy` — Build your own kube-proxy · 19 stages
 
-`watch-services` · `watch-endpointslices` · `nft-tables` · `clusterip-dnat` ·
-`probability` · `session-affinity` · `masquerade` · `nodeport` ·
-`external-traffic-policy` · `headless` · `named-ports` · `udp` ·
-`endpoint-removal` · `terminating-endpoints` · `topology-hints` ·
-`loadbalancer` · `incremental-sync` · `resync` · `metrics` ·
-`second-dataplane`
+`watch-services` · `watch-endpointslices` · `nft-table` · `clusterip` ·
+`load-balance` · `named-ports` · `no-endpoints` · `nodeport` · `masquerade` ·
+`session-affinity` · `terminating-endpoints` · `internal-traffic-policy` ·
+`external-traffic-policy` · `loadbalancer` · `health-check-node-port` · `udp` ·
+`partial-sync` · `cleanup` · `kube-proxy-parity`
 
 ---
 
@@ -258,14 +265,23 @@ cloned.
 `scale-subresource` · `stabilization` · `behavior-policies` ·
 `custom-metrics` · `external-metrics` · `multi-metric`
 
-### `kubeadm` — Build your own cluster bootstrap · 22 stages
+### [x] `kubeadm` — Build your own cluster bootstrap · 16 stages
+
+The PKI, the kubeconfigs and the four static pods, run by a kind worker's own
+kubelet as a second control plane beside the cluster's; then bootstrap
+tokens, signed cluster-info and the CSR flow a node joins with.
 
 `ca` · `serving-certs` · `client-certs` · `sa-keys` · `kubeconfigs` ·
 `etcd-static-pod` · `apiserver-static-pod` · `controller-manager` ·
-`scheduler` · `kubelet-config` · `bootstrap-token` · `csr-approval` ·
-`cluster-info` · `kube-proxy-addon` · `dns-addon` · `cni-install` ·
-`node-join` · `control-plane-join` · `upgrade` · `cert-renewal` · `reset` ·
-`smoke-test`
+`scheduler` · `bootstrap-token` · `csr-approval` · `cluster-info` ·
+`node-join` · `join-command` · `cert-renewal` · `reset`
+
+Left out because a kind cluster cannot grade them honestly: `kubelet-config`,
+`kube-proxy-addon`, `dns-addon` and `cni-install` need a kubelet joined to
+the new control plane to run anything (the node-plane courses cover them);
+`control-plane-join` needs a second etcd member on another node; `upgrade`
+needs a second set of control-plane images, and a kind node carries one.
+`smoke-test` is the scheduler stage's bound pod.
 
 ---
 

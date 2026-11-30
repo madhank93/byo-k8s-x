@@ -1,0 +1,227 @@
+// A cluster bootstrapper: kubeadm's init, join and reset, in one program.
+package main
+
+import (
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"flag"
+	"fmt"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprintln(os.Stderr, "usage: app init|token|join|certs|reset [flags]")
+		os.Exit(2)
+	}
+	var err error
+	switch os.Args[1] {
+	case "init":
+		err = runInit(os.Args[2:])
+	default:
+		err = fmt.Errorf("unknown command %q", os.Args[1])
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+}
+
+// config is everything init is told about the cluster it makes.
+type config struct {
+	dir         string
+	manifestDir string
+	nodeName    string
+	advertise   string
+	version     string
+	etcdImage   string
+	serviceCIDR string
+	extraSANs   string
+}
+
+func (c *config) pki(name string) string { return filepath.Join(c.dir, "pki", name) }
+
+func runInit(args []string) error {
+	var c config
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	fs.StringVar(&c.dir, "dir", "/etc/kubernetes", "where certificates and kubeconfigs go")
+	fs.StringVar(&c.manifestDir, "manifest-dir", "/etc/kubernetes/manifests", "the kubelet's static pod directory")
+	fs.StringVar(&c.nodeName, "node-name", "", "this node's name")
+	fs.StringVar(&c.advertise, "advertise-address", "", "the address the API server is reached at")
+	fs.StringVar(&c.version, "kubernetes-version", "", "the control plane's version, v1.x.y")
+	fs.StringVar(&c.etcdImage, "etcd-image", "", "the etcd image to run")
+	fs.StringVar(&c.serviceCIDR, "service-cidr", "10.96.0.0/12", "the Service IP range")
+	fs.StringVar(&c.extraSANs, "apiserver-cert-extra-sans", "", "extra names and addresses for the API server certificate")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	ca, err := ensureCA(c.pki("ca"), "kubernetes")
+	if err != nil {
+		return err
+	}
+	if err := servingCert(&c, ca); err != nil {
+		return err
+	}
+	return clientCerts(&c, ca)
+}
+
+// clientCerts are the identities the API server presents when it is the
+// client: to kubelets, and to aggregated API servers behind the front proxy.
+func clientCerts(c *config, ca *authority) error {
+	err := ensureLeaf(c.pki("apiserver-kubelet-client"), ca, &x509.Certificate{
+		Subject:     pkix.Name{CommonName: "kube-apiserver-kubelet-client", Organization: []string{"kubeadm:cluster-admins"}},
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	})
+	if err != nil {
+		return err
+	}
+	// A CA of its own: anything it signs may assert any user to an
+	// aggregated server, so the cluster CA must not be able to.
+	fp, err := ensureCA(c.pki("front-proxy-ca"), "front-proxy-ca")
+	if err != nil {
+		return err
+	}
+	return ensureLeaf(c.pki("front-proxy-client"), fp, &x509.Certificate{
+		Subject:     pkix.Name{CommonName: "front-proxy-client"},
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	})
+}
+
+// servingCert is the API server's certificate: every name a client inside or
+// outside the cluster might dial it by.
+func servingCert(c *config, ca *authority) error {
+	_, cidr, err := net.ParseCIDR(c.serviceCIDR)
+	if err != nil {
+		return fmt.Errorf("--service-cidr: %w", err)
+	}
+	// The kubernetes Service always takes the range's first address.
+	svc := slices.Clone(cidr.IP.To4())
+	svc[3]++
+	tmpl := &x509.Certificate{
+		Subject:     pkix.Name{CommonName: "kube-apiserver"},
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames: []string{"kubernetes", "kubernetes.default", "kubernetes.default.svc",
+			"kubernetes.default.svc.cluster.local", c.nodeName},
+		IPAddresses: []net.IP{svc, net.ParseIP(c.advertise)},
+	}
+	for _, san := range strings.Split(c.extraSANs, ",") {
+		if ip := net.ParseIP(san); ip != nil {
+			tmpl.IPAddresses = append(tmpl.IPAddresses, ip)
+		} else if san != "" {
+			tmpl.DNSNames = append(tmpl.DNSNames, san)
+		}
+	}
+	return ensureLeaf(c.pki("apiserver"), ca, tmpl)
+}
+
+// ensureLeaf issues a one-year certificate from ca, unless path.crt already
+// holds one that ca signed.
+func ensureLeaf(path string, ca *authority, tmpl *x509.Certificate) error {
+	if old, err := loadPair(path); err == nil && old.cert.CheckSignatureFrom(ca.cert) == nil {
+		return nil
+	}
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	tmpl.SerialNumber = serial()
+	tmpl.NotBefore = now.Add(-5 * time.Minute)
+	tmpl.NotAfter = now.Add(365 * 24 * time.Hour)
+	tmpl.KeyUsage = x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, key.Public(), ca.key)
+	if err != nil {
+		return err
+	}
+	return writePair(path, der, key)
+}
+
+// authority is a CA that can sign: its certificate and private key.
+type authority struct {
+	cert *x509.Certificate
+	key  crypto.Signer
+}
+
+// ensureCA loads the CA at path.crt and path.key, creating it only when
+// neither exists. Replacing a CA would orphan everything it ever signed.
+func ensureCA(path, cn string) (*authority, error) {
+	if ca, err := loadPair(path); err == nil {
+		return ca, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	tmpl := &x509.Certificate{
+		SerialNumber:          serial(),
+		Subject:               pkix.Name{CommonName: cn},
+		NotBefore:             now.Add(-5 * time.Minute),
+		NotAfter:              now.Add(10 * 365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
+	if err != nil {
+		return nil, err
+	}
+	cert, _ := x509.ParseCertificate(der)
+	return &authority{cert, key}, writePair(path, der, key)
+}
+
+// loadPair reads path.crt and path.key.
+func loadPair(path string) (*authority, error) {
+	certPEM, err := os.ReadFile(path + ".crt")
+	if err != nil {
+		return nil, err
+	}
+	keyPEM, err := os.ReadFile(path + ".key")
+	if err != nil {
+		return nil, err
+	}
+	cb, _ := pem.Decode(certPEM)
+	kb, _ := pem.Decode(keyPEM)
+	if cb == nil || kb == nil {
+		return nil, fmt.Errorf("%s.crt or %s.key is not PEM", path, path)
+	}
+	cert, err := x509.ParseCertificate(cb.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	key, err := x509.ParsePKCS1PrivateKey(kb.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	return &authority{cert, key}, nil
+}
+
+// writePair writes a certificate and its key, the key readable by root only.
+func writePair(path string, der []byte, key *rsa.PrivateKey) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(path+".crt", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
+		return err
+	}
+	return os.WriteFile(path+".key", pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}), 0o600)
+}
+
+func serial() *big.Int {
+	n, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
+	return n
+}

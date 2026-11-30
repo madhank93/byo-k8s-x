@@ -47,19 +47,19 @@ entries:
 
   - slug: kubelet
     name: Build your own kubelet
-    status: planned
+    status: shipped
     tier: the node plane
     blurb: Register a node, run the pods assigned to it, report what happened.
 
   - slug: cni
     name: Build your own CNI plugin
-    status: planned
+    status: shipped
     tier: the node plane
     blurb: veth pairs, IPAM, routes, and an overlay across nodes.
 
   - slug: kube-proxy
     name: Build your own kube-proxy
-    status: planned
+    status: shipped
     tier: the node plane
     blurb: Services and EndpointSlices turned into a working data plane.
 
@@ -89,6 +89,6 @@ entries:
 
   - slug: kubeadm
     name: Build your own cluster bootstrap
-    status: planned
+    status: shipped
     tier: the ecosystem
     blurb: PKI, static pods, bootstrap tokens — a control plane from nothing.
