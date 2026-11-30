@@ -33,6 +33,7 @@ const (
 var courseColors = []string{
 	"#326ce5", "#4fa86d", "#d29922", "#9b5de5", "#e36f0e",
 	"#00a6a6", "#c9184a", "#5a7d9a", "#7f8c00", "#b5179e",
+	"#8d6e63", "#0096c7", "#2d6a4f", "#ef476f", "#3a0ca3",
 }
 
 type stageEntry struct {

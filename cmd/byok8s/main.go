@@ -74,7 +74,7 @@ func takeCourseFlag(args []string) ([]string, error) {
 func usage() {
 	fmt.Fprint(os.Stderr, `byok8s — build your own Kubernetes tooling
 
-  byok8s courses            every course, shipped and planned
+  byok8s courses            every course and whether it has shipped
   byok8s up                 create the kind cluster the courses run against
   byok8s down               delete it
   byok8s doctor             check the environment can run a course
