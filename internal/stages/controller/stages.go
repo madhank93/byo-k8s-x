@@ -328,11 +328,16 @@ func stageLister(ctx context.Context, env *kube.Env, bin string) error {
 	if err := awaitLine(ctx, p, "cache 3", 30*time.Second); err != nil {
 		return fmt.Errorf("after three Websites the cache should hold three: %w", err)
 	}
+	// "cache 2" was already printed on the way up to three, so only a new one
+	// shows the cache tracking the delete.
+	before := countLines(p.Stdout(), "cache 2")
 	if err := websites.Delete(ctx, "third", metav1.DeleteOptions{}); err != nil {
 		return err
 	}
-	if err := awaitLine(ctx, p, "cache 2", 30*time.Second); err != nil {
-		return fmt.Errorf("after a delete the cache should hold two: %w", err)
+	if err := waitFor(ctx, "the cache to report two after a delete", 30*time.Second, func(context.Context) (bool, error) {
+		return countLines(p.Stdout(), "cache 2") > before, nil
+	}); err != nil {
+		return fmt.Errorf("after a delete the cache should hold two: %w\nthe program said:\n%s", err, tail(p.Stdout()))
 	}
 	return nil
 }
@@ -389,6 +394,9 @@ func stageWorkqueue(ctx context.Context, env *kube.Env, bin string) error {
 	switch {
 	case passes == 0:
 		return fmt.Errorf("no pass over %q at all:\n%s", key, tail(out))
+	case passes < 2:
+		// The burst came after the first pass, so it needs one of its own.
+		return fmt.Errorf("no pass over %q after the burst of updates — a key never marked Done is never handed out again:\n%s", key, tail(out))
 	case passes > events+retries:
 		return fmt.Errorf("%d passes for %d events over %q — a queue collapses work, it does not invent it:\n%s",
 			passes, events, key, tail(out))
@@ -679,28 +687,36 @@ func stageUpdateSpec(ctx context.Context, env *kube.Env, bin string) error {
 		return err
 	}
 
-	if err := updateWebsite(ctx, websites, "rollout", func(site *unstructured.Unstructured) error {
-		if err := unstructured.SetNestedField(site.Object, after, "spec", "image"); err != nil {
+	// The image changes on its own first: a pass that only looks at replicas
+	// to decide whether anything differs would never roll it out.
+	deployments := env.Client.AppsV1().Deployments(env.Namespace)
+	steps := []struct {
+		field    string
+		value    any
+		replicas int32
+	}{
+		{"image", after, 1},
+		{"replicas", int64(3), 3},
+	}
+	for _, step := range steps {
+		if err := updateWebsite(ctx, websites, "rollout", func(site *unstructured.Unstructured) error {
+			return unstructured.SetNestedField(site.Object, step.value, "spec", step.field)
+		}); err != nil {
 			return err
 		}
-		return unstructured.SetNestedField(site.Object, int64(3), "spec", "replicas")
-	}); err != nil {
-		return err
-	}
-
-	deployments := env.Client.AppsV1().Deployments(env.Namespace)
-	if err := waitFor(ctx, "the Deployment to follow the Website's new spec", 60*time.Second, func(ctx context.Context) (bool, error) {
-		got, err := deployments.Get(ctx, "rollout", metav1.GetOptions{})
-		if err != nil {
-			return false, nil
+		if err := waitFor(ctx, "the Deployment to follow a change to spec."+step.field, 60*time.Second, func(ctx context.Context) (bool, error) {
+			got, err := deployments.Get(ctx, "rollout", metav1.GetOptions{})
+			if err != nil {
+				return false, nil
+			}
+			if len(got.Spec.Template.Spec.Containers) == 0 {
+				return false, nil
+			}
+			return got.Spec.Template.Spec.Containers[0].Image == after &&
+				got.Spec.Replicas != nil && *got.Spec.Replicas == step.replicas, nil
+		}); err != nil {
+			return fmt.Errorf("%w\nthe program said:\n%s", err, tail(p.Stdout()))
 		}
-		if len(got.Spec.Template.Spec.Containers) == 0 {
-			return false, nil
-		}
-		return got.Spec.Template.Spec.Containers[0].Image == after &&
-			got.Spec.Replicas != nil && *got.Spec.Replicas == 3, nil
-	}); err != nil {
-		return fmt.Errorf("%w\nthe program said:\n%s", err, tail(p.Stdout()))
 	}
 	return nil
 }
@@ -798,16 +814,25 @@ func stageRequeueOnError(ctx context.Context, env *kube.Env, bin string) error {
 	if err := awaitLine(ctx, p, "retry "+key, 60*time.Second); err != nil {
 		return fmt.Errorf("a failed pass must be retried, not dropped: %w", err)
 	}
+	// Nothing about the Website changes while it fails, so only a requeue can
+	// produce a second attempt.
+	if err := waitFor(ctx, "a second attempt at "+key, 30*time.Second, func(context.Context) (bool, error) {
+		return countPrefixed(p.Stdout(), "retry "+key) >= 2, nil
+	}); err != nil {
+		return fmt.Errorf("a failed pass was reported once and never tried again — it has to go back on the queue: %w\nthe program said:\n%s", err, tail(p.Stdout()))
+	}
 	if done, res := p.Exited(); done {
 		return fmt.Errorf("the program exited (%d) because one Website could not be reconciled — one bad object must not stop the loop:\n%s",
 			res.ExitCode, tail(res.Stderr))
 	}
 
-	// Retries must back off rather than spin: a hot loop would produce
-	// hundreds of attempts in the time this takes.
+	// Retries must back off rather than spin. Client-side throttling caps a
+	// hot loop at a few attempts a second, so count late, once backoff has grown.
+	time.Sleep(8 * time.Second)
+	early := countPrefixed(p.Stdout(), "retry "+key)
 	time.Sleep(5 * time.Second)
-	if attempts := countPrefixed(p.Stdout(), "retry "+key); attempts > 40 {
-		return fmt.Errorf("%d retries in a few seconds — failures must back off, not spin", attempts)
+	if late := countPrefixed(p.Stdout(), "retry "+key) - early; late > 3 {
+		return fmt.Errorf("%d retries in five seconds, well after the first failure — failures must back off, not spin", late)
 	}
 
 	// Fix the Website: the same key must now succeed.
@@ -1028,7 +1053,9 @@ func stageConditions(ctx context.Context, env *kube.Env, bin string) error {
 		return err
 	}
 
-	if _, err := websites.Create(ctx, website("ready", map[string]any{"image": "registry.k8s.io/pause:3.9", "replicas": int64(1)}), metav1.CreateOptions{}); err != nil {
+	// An image that cannot be pulled holds the Website not-ready for as long
+	// as the stage needs, whatever the speed of the cluster.
+	if _, err := websites.Create(ctx, website("ready", map[string]any{"image": "registry.k8s.io/pause:byok8s-missing", "replicas": int64(1)}), metav1.CreateOptions{}); err != nil {
 		return err
 	}
 
@@ -1049,6 +1076,31 @@ func stageConditions(ctx context.Context, env *kube.Env, bin string) error {
 		if v, _ := first[field].(string); v == "" {
 			return fmt.Errorf("the Ready condition has no %s — a condition without one is not a condition:\n%v", field, first)
 		}
+	}
+	if first["status"] == "True" {
+		return fmt.Errorf("Ready is True while the Deployment has no ready replicas:\n%v", first)
+	}
+
+	// lastTransitionTime means "since when": passes that change nothing must
+	// leave it alone. Fifteen seconds spans a resync.
+	time.Sleep(15 * time.Second)
+	got, err := websites.Get(ctx, "ready", metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	later := condition(got, "Ready")
+	switch {
+	case later == nil || later["status"] != first["status"]:
+		return fmt.Errorf("the Ready condition changed from %v to %v with nothing becoming ready", first, later)
+	case later["lastTransitionTime"] != first["lastTransitionTime"]:
+		return fmt.Errorf("lastTransitionTime moved from %v to %v with no transition — it has to say when the status last changed, not when it was last written",
+			first["lastTransitionTime"], later["lastTransitionTime"])
+	}
+
+	if err := updateWebsite(ctx, websites, "ready", func(site *unstructured.Unstructured) error {
+		return unstructured.SetNestedField(site.Object, "registry.k8s.io/pause:3.9", "spec", "image")
+	}); err != nil {
+		return err
 	}
 
 	if err := waitFor(ctx, "the Ready condition to become True", 150*time.Second, func(ctx context.Context) (bool, error) {
@@ -1286,29 +1338,42 @@ func stageSecondaryWatch(ctx context.Context, env *kube.Env, bin string) error {
 		return err
 	}
 
+	// Two rounds of delete-and-recreate, each with a window shorter than a
+	// resync: a timer can be lucky once, but the round after a timer-driven
+	// recreate starts with the next tick most of a period away.
 	deployments := env.Client.AppsV1().Deployments(env.Namespace)
-	if err := deployments.Delete(ctx, "watched", metav1.DeleteOptions{}); err != nil {
-		return err
-	}
-
-	// The child event has to reach the loop as work on its owner.
-	if err := awaitLine(ctx, p, "child "+env.Namespace+"/watched owned by "+env.Namespace+"/watched", 30*time.Second); err != nil {
-		return fmt.Errorf("a change to a child was never mapped back to its Website: %w", err)
-	}
-
-	var after *appsv1.Deployment
-	if err := waitFor(ctx, "the Deployment to be recreated", 60*time.Second, func(ctx context.Context) (bool, error) {
-		got, err := deployments.Get(ctx, "watched", metav1.GetOptions{})
-		if err != nil {
-			return false, nil
+	key := env.Namespace + "/watched"
+	childLine := "child " + key + " owned by " + key
+	for round := 1; round <= 2; round++ {
+		// Let the rollout settle: its status updates are child events too.
+		if err := waitFor(ctx, "the Deployment to become ready", 60*time.Second, func(ctx context.Context) (bool, error) {
+			got, err := deployments.Get(ctx, "watched", metav1.GetOptions{})
+			return err == nil && got.Status.ReadyReplicas >= 1, nil
+		}); err != nil {
+			return err
 		}
-		after = got
-		return got.UID != before.UID, nil
-	}); err != nil {
-		return fmt.Errorf("%w\nthe program said:\n%s", err, tail(p.Stdout()))
-	}
-	if after.UID == before.UID {
-		return fmt.Errorf("the Deployment was never actually replaced")
+		time.Sleep(time.Second)
+		mapped := countLines(p.Stdout(), childLine)
+		if err := deployments.Delete(ctx, "watched", metav1.DeleteOptions{}); err != nil {
+			return err
+		}
+
+		var after *appsv1.Deployment
+		if err := waitFor(ctx, "the Deployment to be recreated", 3*time.Second, func(ctx context.Context) (bool, error) {
+			got, err := deployments.Get(ctx, "watched", metav1.GetOptions{})
+			if err != nil {
+				return false, nil
+			}
+			after = got
+			return got.UID != before.UID, nil
+		}); err != nil {
+			return fmt.Errorf("round %d: %w — a deleted child must be rebuilt as soon as it is seen, not when the timer comes round\nthe program said:\n%s", round, err, tail(p.Stdout()))
+		}
+		// The child event has to reach the loop as work on its owner.
+		if countLines(p.Stdout(), childLine) <= mapped {
+			return fmt.Errorf("the deleted Deployment was rebuilt but never mapped back to its Website:\n%s", tail(p.Stdout()))
+		}
+		before = after
 	}
 	return nil
 }
@@ -1326,10 +1391,12 @@ func stageForeignChildren(ctx context.Context, env *kube.Env, bin string) error 
 
 	// A Deployment that already has a controller: someone else's object that
 	// happens to share the name.
-	if err := env.SeedConfigMap(ctx, "other-owner"); err != nil {
+	// The owner shares the Website's name, so only its UID says it is not
+	// the Website.
+	if err := env.SeedConfigMap(ctx, "guarded"); err != nil {
 		return err
 	}
-	cm, err := env.ConfigMap(ctx, "other-owner")
+	cm, err := env.ConfigMap(ctx, "guarded")
 	if err != nil {
 		return err
 	}
@@ -1647,13 +1714,14 @@ func stageGracefulShutdown(ctx context.Context, env *kube.Env, bin string) error
 	}
 
 	// The lease was handed back, so the next instance leads at once rather
-	// than waiting for it to expire.
+	// than waiting for it to expire. A newcomer waits a full lease duration
+	// (15s is usual) after first seeing an unreleased lease, so allow less.
 	next, stopNext, err := launch(ctx, env, bin, "--metrics-addr=127.0.0.1:9142", "--identity=successor")
 	if err != nil {
 		return err
 	}
 	defer stopNext()
-	if err := awaitLine(ctx, next, "leading as successor", 20*time.Second); err != nil {
+	if err := awaitLine(ctx, next, "leading as successor", 10*time.Second); err != nil {
 		return fmt.Errorf("the next instance had to wait out the lease — releasing it on shutdown is what makes the handover quick: %w", err)
 	}
 	return nil
