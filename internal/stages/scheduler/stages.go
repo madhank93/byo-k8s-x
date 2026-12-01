@@ -98,7 +98,9 @@ func stageWatchUnscheduled(ctx context.Context, env *kube.Env, bin string) error
 	if err := seedPod(ctx, env, "before", schedulerName); err != nil {
 		return err
 	}
-	if err := seedPod(ctx, env, "elsewhere", "default-scheduler"); err != nil {
+	// No scheduler serves this name, so the pod stays unbound for the whole
+	// run; one naming default-scheduler is bound before the program could see it.
+	if err := seedPod(ctx, env, "elsewhere", schedulerName+"-elsewhere"); err != nil {
 		return err
 	}
 
@@ -119,10 +121,10 @@ func stageWatchUnscheduled(ctx context.Context, env *kube.Env, bin string) error
 		return fmt.Errorf("pod after names %s and was created while the program ran, and it was never reported: a list alone sees only what already existed: %w", schedulerName, err)
 	}
 
-	// The pod naming the default scheduler existed before the program started,
+	// The pod naming another scheduler existed before the program started,
 	// so if it was going to be reported, it would be before "after" was.
 	if strings.Contains(p.Stdout(), env.Namespace+"/elsewhere") {
-		return fmt.Errorf("pod elsewhere names the default scheduler and was reported anyway: only pods naming %s are this program's\nthe program said:\n%s", schedulerName, tail(p.Stdout()))
+		return fmt.Errorf("pod elsewhere names another scheduler and was reported anyway: only pods naming %s are this program's\nthe program said:\n%s", schedulerName, tail(p.Stdout()))
 	}
 	return nil
 }
@@ -1458,16 +1460,33 @@ func stageFitResources(ctx context.Context, env *kube.Env, bin string) error {
 	defer cleanup()
 
 	cpu, mem := room[corev1.ResourceCPU], room[corev1.ResourceMemory]
+
+	// Half of one worker's cpu is held by a pod no scheduler placed. Its room is
+	// just as gone, so that worker takes no cpu pod below and counts as full.
+	workers, err := workerNodes(ctx, env)
+	if err != nil {
+		return err
+	}
+	zero := int64(0)
+	defer func() {
+		_ = env.Client.CoreV1().Pods(env.Namespace).Delete(context.WithoutCancel(ctx), "foreign",
+			metav1.DeleteOptions{GracePeriodSeconds: &zero})
+	}()
+	if err := seedBallast(ctx, env, "foreign", workers[0], milliCPU(cpu.MilliValue()*50/100)); err != nil {
+		return err
+	}
+
 	// More than half of what a worker has free: one such pod fits on a node and
 	// two never do, whatever size the workers are and whatever is already on them.
 	for _, ask := range []struct {
 		resource corev1.ResourceName
 		amount   string
+		open     int // workers that must take one before a pod may wait
 	}{
-		{corev1.ResourceCPU, shareOfCPU(cpu, 60)},
-		{corev1.ResourceMemory, apiresource.NewQuantity(mem.Value()*60/100, apiresource.BinarySI).String()},
+		{corev1.ResourceCPU, shareOfCPU(cpu, 60), len(workers) - 1},
+		{corev1.ResourceMemory, apiresource.NewQuantity(mem.Value()*60/100, apiresource.BinarySI).String(), len(workers)},
 	} {
-		done, err := fillNodes(ctx, env, p, string(ask.resource), ask.amount+" of "+string(ask.resource), func(name string) error {
+		done, err := fillNodes(ctx, env, p, ask.open, string(ask.resource), ask.amount+" of "+string(ask.resource), func(name string) error {
 			return seedRequestingPod(ctx, env, name, ask.resource, ask.amount)
 		})
 		done()
@@ -1475,13 +1494,15 @@ func stageFitResources(ctx context.Context, env *kube.Env, bin string) error {
 			return err
 		}
 	}
+
 	return nil
 }
 
 // fillNodes creates pods with seed, one at a time, until one is left waiting,
 // and returns a cleanup that deletes them. Each pod must be one no node can
-// take twice; prefix names the pods and what describes what each asks for.
-func fillNodes(ctx context.Context, env *kube.Env, p *runner.Process, prefix, what string, seed func(name string) error) (func(), error) {
+// take twice, and open nodes must take one before a pod may wait; prefix names
+// the pods and what describes what each asks for.
+func fillNodes(ctx context.Context, env *kube.Env, p *runner.Process, open int, prefix, what string, seed func(name string) error) (func(), error) {
 	var created []string
 	cleanup := func() {
 		zero := int64(0)
@@ -1507,8 +1528,8 @@ func fillNodes(ctx context.Context, env *kube.Env, p *runner.Process, prefix, wh
 			node = got.Spec.NodeName
 			return node != "", nil
 		}); err != nil {
-			// Left waiting is right once every worker holds one.
-			if len(holder) < 3 {
+			// Left waiting is right once every open worker holds one.
+			if len(holder) < open {
 				return cleanup, fmt.Errorf("pod %s asks for %s and was left waiting while only %d node(s) held such a pod: a worker still had room\nthe program said:\n%s", name, what, len(holder), tail(p.Stdout()))
 			}
 			return cleanup, nil
@@ -1537,9 +1558,9 @@ func fillNodes(ctx context.Context, env *kube.Env, p *runner.Process, prefix, wh
 
 // stageFitPorts checks the program keeps a host port to one pod per node.
 //
-// Pods asking for host port 8080 are created one at a time until one has
-// nowhere to go. A pod asking for 8081 must then still find a node: a port is
-// held by its number and protocol, not by the node.
+// Pods asking for TCP host port 8080 are created one at a time until one has
+// nowhere to go. Pods asking for TCP 8081 and UDP 8080 must then still find a
+// node: a port is held by its number and protocol, not by the node.
 func stageFitPorts(ctx context.Context, env *kube.Env, bin string) error {
 	p, cleanup, err := launch(ctx, env, bin)
 	if err != nil {
@@ -1547,8 +1568,8 @@ func stageFitPorts(ctx context.Context, env *kube.Env, bin string) error {
 	}
 	defer cleanup()
 
-	done, err := fillNodes(ctx, env, p, "port", "host port 8080", func(name string) error {
-		return seedPortPod(ctx, env, name, 8080)
+	done, err := fillNodes(ctx, env, p, 3, "port", "host port 8080", func(name string) error {
+		return seedPortPod(ctx, env, name, 8080, corev1.ProtocolTCP)
 	})
 	defer done()
 	if err != nil {
@@ -1556,28 +1577,28 @@ func stageFitPorts(ctx context.Context, env *kube.Env, bin string) error {
 	}
 
 	zero := int64(0)
-	defer func() {
-		_ = env.Client.CoreV1().Pods(env.Namespace).Delete(context.WithoutCancel(ctx), "other-port",
-			metav1.DeleteOptions{GracePeriodSeconds: &zero})
-	}()
-	if err := seedPortPod(ctx, env, "other-port", 8081); err != nil {
-		return err
-	}
-	if err := waitFor(ctx, "pod other-port to be bound", 30*time.Second, func(ctx context.Context) (bool, error) {
-		got, err := env.Client.CoreV1().Pods(env.Namespace).Get(ctx, "other-port", metav1.GetOptions{})
-		if err != nil {
-			return false, err
+	for _, other := range []struct {
+		name     string
+		port     int32
+		protocol corev1.Protocol
+	}{{"other-port", 8081, corev1.ProtocolTCP}, {"other-protocol", 8080, corev1.ProtocolUDP}} {
+		defer func() {
+			_ = env.Client.CoreV1().Pods(env.Namespace).Delete(context.WithoutCancel(ctx), other.name,
+				metav1.DeleteOptions{GracePeriodSeconds: &zero})
+		}()
+		if err := seedPortPod(ctx, env, other.name, other.port, other.protocol); err != nil {
+			return err
 		}
-		return got.Spec.NodeName != "", nil
-	}); err != nil {
-		return fmt.Errorf("pod other-port asks for host port 8081, which no node holds, and was left waiting: a port is held by its number and protocol, not by the node\nthe program said:\n%s", tail(p.Stdout()))
+		if _, err := boundNode(ctx, env, other.name, 30*time.Second); err != nil {
+			return fmt.Errorf("pod %s asks for host port %s %d, which no node holds, and was left waiting: a port is held by its number and protocol, not by the node\nthe program said:\n%s", other.name, other.protocol, other.port, tail(p.Stdout()))
+		}
 	}
 	return nil
 }
 
-// seedPortPod creates a pod naming this scheduler that claims a TCP port on
-// its node's own network.
-func seedPortPod(ctx context.Context, env *kube.Env, name string, port int32) error {
+// seedPortPod creates a pod naming this scheduler that claims a port on its
+// node's own network.
+func seedPortPod(ctx context.Context, env *kube.Env, name string, port int32, protocol corev1.Protocol) error {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: env.Namespace},
 		Spec: corev1.PodSpec{
@@ -1585,7 +1606,7 @@ func seedPortPod(ctx context.Context, env *kube.Env, name string, port int32) er
 			Containers: []corev1.Container{{
 				Name:  "app",
 				Image: "registry.k8s.io/pause:3.9",
-				Ports: []corev1.ContainerPort{{ContainerPort: 80, HostPort: port, Protocol: corev1.ProtocolTCP}},
+				Ports: []corev1.ContainerPort{{ContainerPort: 80, HostPort: port, Protocol: protocol}},
 			}},
 		},
 	}
@@ -1614,7 +1635,7 @@ func stageTaints(ctx context.Context, env *kube.Env, bin string) error {
 	defer taintNode(context.WithoutCancel(ctx), env, tainted, key, "", "")
 
 	zero := int64(0)
-	seeded := []string{"tolerating"}
+	seeded := []string{"tolerating", "wrong-value"}
 	defer func() {
 		for _, name := range seeded {
 			_ = env.Client.CoreV1().Pods(env.Namespace).Delete(context.WithoutCancel(ctx), name,
@@ -1627,6 +1648,14 @@ func stageTaints(ctx context.Context, env *kube.Env, bin string) error {
 		return err
 	}
 	defer cleanup()
+
+	// Both select the tainted worker, so it is the only node either can have:
+	// the toleration alone decides whether it is a node at all.
+	only := map[string]string{"kubernetes.io/hostname": tainted}
+	wrong := []corev1.Toleration{{Key: key, Operator: corev1.TolerationOpEqual, Value: "no", Effect: corev1.TaintEffectNoSchedule}}
+	if err := seedPodWith(ctx, env, "wrong-value", only, wrong); err != nil {
+		return err
+	}
 
 	// Pods that tolerate nothing: none may land on the tainted worker, and none
 	// on the control plane, which carries a NoSchedule taint of its own.
@@ -1648,19 +1677,27 @@ func stageTaints(ctx context.Context, env *kube.Env, bin string) error {
 		}
 	}
 
-	// A pod that tolerates the taint may go there — and with every other node
-	// already holding one of the pods above, it is the only place left.
+	// A pod that tolerates the taint may go there.
 	tolerations := []corev1.Toleration{{
 		Key:      key,
 		Operator: corev1.TolerationOpEqual,
 		Value:    "yes",
 		Effect:   corev1.TaintEffectNoSchedule,
 	}}
-	if err := seedToleratingPod(ctx, env, "tolerating", tolerations); err != nil {
+	if err := seedPodWith(ctx, env, "tolerating", only, tolerations); err != nil {
 		return err
 	}
 	if _, err := boundNode(ctx, env, "tolerating", 60*time.Second); err != nil {
-		return fmt.Errorf("pod tolerating carries a toleration for %s=yes:NoSchedule and was never bound: a taint keeps out only the pods that do not answer it: %w\nthe program said:\n%s", key, err, tail(p.Stdout()))
+		return fmt.Errorf("pod tolerating carries a toleration for %s=yes:NoSchedule and selects %s, and was never bound: a taint keeps out only the pods that do not answer it: %w\nthe program said:\n%s", key, tainted, err, tail(p.Stdout()))
+	}
+
+	// Created before the plain pods, so it has been decided about by now.
+	got, err := env.Client.CoreV1().Pods(env.Namespace).Get(ctx, "wrong-value", metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if got.Spec.NodeName != "" {
+		return fmt.Errorf("pod wrong-value tolerates %s=no:NoSchedule and was bound to %s, which is tainted %s=yes: an Equal toleration answers only the taint with its value", key, got.Spec.NodeName, key)
 	}
 	return nil
 }
@@ -1766,7 +1803,7 @@ func stageNodeAffinity(ctx context.Context, env *kube.Env, bin string) error {
 	}
 
 	zero := int64(0)
-	seeded := []string{"nowhere", "or-terms", "and-expressions", "not-in-west"}
+	seeded := []string{"nowhere", "both-disks", "or-terms", "and-expressions", "not-in-west"}
 	defer func() {
 		for _, name := range seeded {
 			_ = env.Client.CoreV1().Pods(env.Namespace).Delete(context.WithoutCancel(ctx), name,
@@ -1796,6 +1833,10 @@ func stageNodeAffinity(ctx context.Context, env *kube.Env, bin string) error {
 	// Nothing matches this one: created first, so the others being placed
 	// proves the program had its chance to decide about it.
 	if err := seedAffinityPod(ctx, env, "nowhere", []corev1.NodeSelectorTerm{term(in(zone, "south"))}); err != nil {
+		return err
+	}
+	// Each expression alone matches a node, and no node matches both.
+	if err := seedAffinityPod(ctx, env, "both-disks", []corev1.NodeSelectorTerm{term(in(zone, "west"), in(disk, "nvme"))}); err != nil {
 		return err
 	}
 
@@ -1836,12 +1877,17 @@ func stageNodeAffinity(ctx context.Context, env *kube.Env, bin string) error {
 		return fmt.Errorf("pod not-in-west was bound to %s, which is labelled zone=west", west)
 	}
 
-	got, err := env.Client.CoreV1().Pods(env.Namespace).Get(ctx, "nowhere", metav1.GetOptions{})
-	if err != nil {
-		return err
-	}
-	if got.Spec.NodeName != "" {
-		return fmt.Errorf("pod nowhere asks for zone=south, which no node carries, and was bound to %s", got.Spec.NodeName)
+	for _, w := range []struct{ name, why string }{
+		{"nowhere", "asks for zone=south, which no node carries"},
+		{"both-disks", "asks for zone=west and disk=nvme in one term, and no node carries both"},
+	} {
+		got, err := env.Client.CoreV1().Pods(env.Namespace).Get(ctx, w.name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if got.Spec.NodeName != "" {
+			return fmt.Errorf("pod %s %s, and was bound to %s", w.name, w.why, got.Spec.NodeName)
+		}
 	}
 	return nil
 }
@@ -2005,23 +2051,6 @@ func taintNode(ctx context.Context, env *kube.Env, node, key, value string, effe
 	got.Spec.Taints = keep
 	if _, err := env.Client.CoreV1().Nodes().Update(ctx, got, metav1.UpdateOptions{}); err != nil {
 		return fmt.Errorf("taint node %s: %w", node, err)
-	}
-	return nil
-}
-
-// seedToleratingPod creates a pod naming this scheduler that carries the given
-// tolerations.
-func seedToleratingPod(ctx context.Context, env *kube.Env, name string, tolerations []corev1.Toleration) error {
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: env.Namespace},
-		Spec: corev1.PodSpec{
-			SchedulerName: schedulerName,
-			Tolerations:   tolerations,
-			Containers:    []corev1.Container{{Name: "app", Image: "registry.k8s.io/pause:3.9"}},
-		},
-	}
-	if _, err := env.Client.CoreV1().Pods(env.Namespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
-		return fmt.Errorf("seed pod %s: %w", name, err)
 	}
 	return nil
 }
@@ -2493,18 +2522,18 @@ func stagePriority(ctx context.Context, env *kube.Env, bin string) error {
 		}
 	}()
 	// The unimportant pods are created first, and so have waited longest. A
-	// creation timestamp counts whole seconds, so the batches are a second
-	// apart: arrival order has to be visible for taking it instead of priority
-	// to show.
+	// creation timestamp counts whole seconds, so each high pod is a second
+	// after the one before: arrival order has to be visible, both for taking
+	// it instead of priority to show and for ties among equals to be judged.
 	for b, batch := range []struct {
 		prefix string
 		class  string
 		count  int
 	}{{"low", low, 6}, {"high", high, 3}} {
-		if b > 0 {
-			time.Sleep(1100 * time.Millisecond)
-		}
 		for i := 1; i <= batch.count; i++ {
+			if b > 0 {
+				time.Sleep(1100 * time.Millisecond)
+			}
 			name := fmt.Sprintf("%s-%d", batch.prefix, i)
 			if err := seedPriorityPod(ctx, env, name, batch.class, seat); err != nil {
 				return err
@@ -2556,6 +2585,12 @@ func stagePriority(ctx context.Context, env *kube.Env, bin string) error {
 				return fmt.Errorf("pod %s was placed on %s while a pod of class %s (value %d) was still waiting: the pods waiting for room are compared by priority, not taken in the order they arrived\nthe program said:\n%s",
 					name, node, high, highPriority, tail(p.Stdout()))
 			}
+		}
+		// Equal priority is settled by waiting time: the seat goes to the
+		// high pod created first among those still waiting.
+		if eldest := fmt.Sprintf("high-%d", i+1); placed[eldest] == "" {
+			return fmt.Errorf("worker %s opened and pod %s, the longest waiting of the pods of class %s still pending, was not placed: among equal priorities the pod that has waited longest goes first\nthe program said:\n%s",
+				w, eldest, high, tail(p.Stdout()))
 		}
 		if len(placed) > i+1 {
 			return fmt.Errorf("%d workers are open and %d pods are placed: each of these pods asks for %s, three fifths of a worker, so a worker can hold one\nthe program said:\n%s",
