@@ -17,6 +17,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"time"
 
 	admission "k8s.io/api/admission/v1"
 	admissionv1 "k8s.io/api/admissionregistration/v1"
@@ -1351,7 +1352,10 @@ func stageImpactReport(ctx context.Context, env *kube.Env, bin string) error {
 		return err
 	}
 	// The quota controller writes status once; plan after it, not during it.
-	if err := kube.WaitFor(ctx, "the quota controller to fill in ResourceQuota/norm's status", func(ctx context.Context) (bool, error) {
+	// Bounded because the quota exists only if the program's apply created it.
+	waitCtx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	if err := kube.WaitFor(waitCtx, "the quota controller to fill in ResourceQuota/norm's status", func(ctx context.Context) (bool, error) {
 		q, err := env.Client.CoreV1().ResourceQuotas(env.Namespace).Get(ctx, "norm", metav1.GetOptions{})
 		return err == nil && len(q.Status.Hard) > 0, nil
 	}); err != nil {
