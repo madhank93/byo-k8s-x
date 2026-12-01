@@ -18,6 +18,11 @@ import (
 // first request is slower than any later one.
 const Timeout = 90 * time.Second
 
+// Deadline bounds a whole stage, setup included, so a program that never
+// answers fails the stage instead of hanging the tester. It is a backstop,
+// several times the slowest reference stage on a 4-cpu CI runner.
+const Deadline = 15 * time.Minute
+
 // Stage is one gradable step: the learner's built binary, a namespace of its
 // own, and a verdict.
 type Stage struct {

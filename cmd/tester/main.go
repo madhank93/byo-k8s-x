@@ -17,10 +17,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/madhank93/byo-k8s-x/internal/kube"
 	"github.com/madhank93/byo-k8s-x/internal/runner"
@@ -141,17 +141,21 @@ func run() error {
 		// A course graded without a cluster gets no Env: there is no namespace
 		// to put anything in, and a stage that asked for one would be reaching
 		// for the very thing the learner is building.
+		stageCtx, cancel := context.WithTimeout(ctx, stages.Deadline)
 		var env *kube.Env
-		cancel := func() {}
 		if c.cluster {
-			env, cancel, err = kube.Begin(ctx, slug, tc.Slug, stages.Timeout+30*time.Second)
-			if err != nil {
+			if env, err = kube.Begin(stageCtx, slug, tc.Slug); err != nil {
+				cancel()
 				return fmt.Errorf("[%s] preparing the cluster: %w", title, err)
 			}
 		}
-		err = stage.Run(ctx, env, bin)
+		err = stage.Run(stageCtx, env, bin)
+		timedOut := errors.Is(stageCtx.Err(), context.DeadlineExceeded)
 		cancel()
 
+		if timedOut {
+			return fmt.Errorf("[%s] FAILED\nstage timed out after %s: %v", title, stages.Deadline, err)
+		}
 		if err != nil {
 			return fmt.Errorf("[%s] FAILED\n%v", title, err)
 		}

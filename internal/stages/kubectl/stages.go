@@ -732,11 +732,7 @@ func stageDelete(ctx context.Context, env *kube.Env, bin string) error {
 	if res.ExitCode != 0 {
 		return fmt.Errorf("expected exit 0, got %d\nstderr:\n%s", res.ExitCode, tail(res.Stderr))
 	}
-	// The stage's ctx carries no deadline; bound the wait so a program that
-	// never deletes fails rather than hangs the grader.
-	waitCtx, cancel := context.WithTimeout(ctx, StageTimeout)
-	defer cancel()
-	if err := kube.WaitFor(waitCtx, "the pod to go away", func(ctx context.Context) (bool, error) {
+	if err := kube.WaitFor(ctx, "the pod to go away", func(ctx context.Context) (bool, error) {
 		return env.Gone(ctx, "tau")
 	}); err != nil {
 		return fmt.Errorf("the command exited 0 but the pod is still there: %w", err)

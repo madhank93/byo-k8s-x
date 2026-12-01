@@ -139,7 +139,11 @@ func newWork(ctx context.Context, env *kube.Env, slug, bin string) (*work, error
 	return w, nil
 }
 
-func (w *work) close() { w.clean() }
+func (w *work) close() {
+	// Teardown outlives an expired stage; each node call has its own timeout.
+	w.ctx = context.WithoutCancel(w.ctx)
+	w.clean()
+}
 
 // clean removes everything a run leaves in both nodes: processes in the
 // course's namespaces, the namespaces, links, routes into the course's
