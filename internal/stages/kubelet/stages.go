@@ -438,7 +438,9 @@ func stageNodeLease(ctx context.Context, env *kube.Env, bin string) error {
 	leases := env.Client.CoordinationV1().Leases("kube-node-lease")
 	var l *coordinationv1.Lease
 	var why error
-	if err := kube.WaitFor(ctx, "Lease kube-node-lease/"+w.name, func(ctx context.Context) (bool, error) {
+	leaseCtx, cancelLease := context.WithTimeout(ctx, 30*time.Second)
+	defer cancelLease()
+	if err := kube.WaitFor(leaseCtx, "Lease kube-node-lease/"+w.name, func(ctx context.Context) (bool, error) {
 		if err := w.alive(); err != nil {
 			return false, err
 		}
