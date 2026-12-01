@@ -103,13 +103,13 @@ func Begin(ctx context.Context, course, stage string) (*Env, error) {
 	if err := sweepGraderAPIs(ctx, cs, cfg, course); err != nil {
 		return nil, err
 	}
-	if err := reset(ctx, cs, cfg, ns); err != nil {
+	if err := reset(ctx, cs, cfg, ns, false); err != nil {
 		return nil, err
 	}
 	return &Env{Client: cs, Config: cfg, Namespace: ns}, nil
 }
 
-func reset(ctx context.Context, cs kubernetes.Interface, cfg *rest.Config, ns string) error {
+func reset(ctx context.Context, cs kubernetes.Interface, cfg *rest.Config, ns string, retried bool) error {
 	if _, err := cs.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{}); err == nil {
 		if err := clearFinalizers(ctx, cs, cfg, ns); err != nil {
 			return err
@@ -133,6 +133,11 @@ func reset(ctx context.Context, cs kubernetes.Interface, cfg *rest.Config, ns st
 			Labels: map[string]string{StageLabel: strings.TrimPrefix(ns, "bko-")},
 		},
 	}, metav1.CreateOptions{})
+	// A namespace that reappeared between the gone-check and the create may hold
+	// another run's objects; start over rather than reuse it.
+	if apierrors.IsAlreadyExists(err) && !retried {
+		return reset(ctx, cs, cfg, ns, true)
+	}
 	if err != nil {
 		return fmt.Errorf("create namespace %s: %w", ns, err)
 	}
