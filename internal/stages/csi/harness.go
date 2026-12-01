@@ -126,6 +126,8 @@ func newWork(ctx context.Context, env *kube.Env, slug, bin string) (*work, error
 // close stops the driver and removes everything the stage made in the node.
 func (w *work) close() {
 	w.stop(5 * time.Second)
+	// Teardown outlives an expired stage; each node call has its own timeout.
+	w.ctx = context.WithoutCancel(w.ctx)
 	w.clean()
 }
 

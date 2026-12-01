@@ -89,6 +89,8 @@ func newWork(ctx context.Context, slug, bin string) (*work, error) {
 
 func (w *work) close() {
 	w.reg.close()
+	// Teardown outlives an expired stage; each node call has its own timeout.
+	w.ctx = context.WithoutCancel(w.ctx)
 	w.clean()
 }
 

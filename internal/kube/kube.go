@@ -41,8 +41,7 @@ const StageLabel = "byok8s.dev/stage"
 // stalls every namespace deletion on the cluster until it is removed.
 const GraderAPILabel = "byok8s.dev/grader-api"
 
-// Env is one stage's view of the cluster: a client, an isolated namespace, and
-// a context bounded by the stage's timeout.
+// Env is one stage's view of the cluster: a client and an isolated namespace.
 type Env struct {
 	Client    kubernetes.Interface
 	Config    *rest.Config
@@ -88,28 +87,26 @@ func RESTConfig() (*rest.Config, error) {
 //
 // The sweep covers every namespaced kind the API server knows about, custom
 // ones included: a course that teaches finalizers will leave some behind.
-func Begin(ctx context.Context, course, stage string, timeout time.Duration) (*Env, context.CancelFunc, error) {
+//
+// ctx should be the stage's own, so setup counts against its deadline.
+func Begin(ctx context.Context, course, stage string) (*Env, error) {
 	cfg, err := RESTConfig()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	cs, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
-		return nil, nil, fmt.Errorf("build clientset: %w", err)
+		return nil, fmt.Errorf("build clientset: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, timeout)
 	ns := "bko-" + course + "-" + stage
-
 	if err := sweepGraderAPIs(ctx, cs, cfg, course); err != nil {
-		cancel()
-		return nil, nil, err
+		return nil, err
 	}
 	if err := reset(ctx, cs, cfg, ns); err != nil {
-		cancel()
-		return nil, nil, err
+		return nil, err
 	}
-	return &Env{Client: cs, Config: cfg, Namespace: ns}, cancel, nil
+	return &Env{Client: cs, Config: cfg, Namespace: ns}, nil
 }
 
 func reset(ctx context.Context, cs kubernetes.Interface, cfg *rest.Config, ns string) error {
