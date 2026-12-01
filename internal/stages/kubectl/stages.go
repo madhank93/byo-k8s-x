@@ -20,6 +20,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/yaml"
 
 	"github.com/madhank93/byo-k8s-x/internal/kube"
 	"github.com/madhank93/byo-k8s-x/internal/runner"
@@ -116,11 +117,13 @@ func stageContextOverride(ctx context.Context, env *kube.Env, bin string) error 
 	return nil
 }
 
-var versionRE = regexp.MustCompile(`v\d+\.\d+\.\d+`)
-
 // stageServerVersion — the program builds a client and asks the server what it
-// is. Asserted by shape, never by value: the kind node image moves.
+// is. Compared with what the server reports now, so the kind image can move.
 func stageServerVersion(ctx context.Context, env *kube.Env, bin string) error {
+	want, err := env.Client.Discovery().ServerVersion()
+	if err != nil {
+		return err
+	}
 	res, err := runner.Invoke(ctx, bin, StageTimeout, "version")
 	if err != nil {
 		return err
@@ -128,8 +131,8 @@ func stageServerVersion(ctx context.Context, env *kube.Env, bin string) error {
 	if res.ExitCode != 0 {
 		return fmt.Errorf("expected exit 0, got %d\nstderr:\n%s", res.ExitCode, tail(res.Stderr))
 	}
-	if !versionRE.MatchString(res.Stdout) {
-		return fmt.Errorf("expected a server version like v1.34.0 in stdout, got:\n%s", tail(res.Stdout))
+	if !strings.Contains(res.Stdout, want.GitVersion) {
+		return fmt.Errorf("expected the server's version %s in stdout, got:\n%s", want.GitVersion, tail(res.Stdout))
 	}
 	return nil
 }
@@ -186,6 +189,17 @@ func stageListPods(ctx context.Context, env *kube.Env, bin string) error {
 	for _, want := range []string{"alpha", "beta"} {
 		if !strings.Contains(res.Stdout, want) {
 			return fmt.Errorf("expected pod %q in the output, got:\n%s", want, tail(res.Stdout))
+		}
+	}
+	// kube-system always has pods; seeing one means the list was not scoped
+	// to the context's namespace.
+	others, err := env.Client.CoreV1().Pods("kube-system").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return err
+	}
+	for _, p := range others.Items {
+		if strings.Contains(res.Stdout, p.Name) {
+			return fmt.Errorf("listed kube-system's pod %s — the list must use the context's namespace:\n%s", p.Name, tail(res.Stdout))
 		}
 	}
 	return nil
@@ -251,15 +265,22 @@ func stageTableOutput(ctx context.Context, env *kube.Env, bin string) error {
 	if !strings.HasPrefix(lines[1], "delta") {
 		return fmt.Errorf("expected the row to start with the pod name, got %q", lines[1])
 	}
+	// "delta" is longer than "NAME", so the AGE cells line up only if the
+	// column was padded to its widest cell.
+	h := strings.Index(lines[0], "AGE")
+	r := len(lines[1]) - len(strings.TrimLeft(lines[1][len("delta"):], " \t"))
+	if h != r {
+		return fmt.Errorf("the AGE column is not aligned: header at column %d, row at %d\n%s\n%s", h, r, lines[0], lines[1])
+	}
 	return nil
 }
 
-var ageRE = regexp.MustCompile(`^\d+[smhd]$`)
+var ageRE = regexp.MustCompile(`^\d+s$`)
 
 // stageAgeColumn — the age is humanised, not a timestamp.
 //
-// Asserted by shape rather than value: the pod is seconds old when the stage
-// runs and any exact number would be a race.
+// Asserted by unit rather than value: the pod is seconds old when the stage
+// runs, so only the seconds case is right, and any exact number would be a race.
 func stageAgeColumn(ctx context.Context, env *kube.Env, bin string) error {
 	kc, cleanup, err := scoped(ctx, env, "epsilon")
 	if err != nil {
@@ -283,7 +304,7 @@ func stageAgeColumn(ctx context.Context, env *kube.Env, bin string) error {
 		return fmt.Errorf("expected a NAME and an AGE column, got %q", lines[1])
 	}
 	if !ageRE.MatchString(cols[1]) {
-		return fmt.Errorf("expected an age like 5s, 3m or 2d; got %q in row %q", cols[1], lines[1])
+		return fmt.Errorf("the pod is seconds old, so expected an age like 5s; got %q in row %q", cols[1], lines[1])
 	}
 	return nil
 }
@@ -355,10 +376,21 @@ func stageOutputYAML(ctx context.Context, env *kube.Env, bin string) error {
 	if strings.HasPrefix(strings.TrimSpace(res.Stdout), "{") {
 		return fmt.Errorf("that is JSON, not YAML — the serializer differs, the object does not:\n%s", tail(res.Stdout))
 	}
-	for _, want := range []string{"kind: PodList", "name: eta"} {
-		if !strings.Contains(res.Stdout, want) {
-			return fmt.Errorf("expected %q in the YAML, got:\n%s", want, tail(res.Stdout))
-		}
+	// Decoded rather than grepped: a YAML library fed the Go struct emits
+	// "typemeta:" and "objectmeta:" with the API's keys nested under them.
+	var out struct {
+		Kind  string `json:"kind"`
+		Items []struct {
+			Metadata struct {
+				Name string `json:"name"`
+			} `json:"metadata"`
+		} `json:"items"`
+	}
+	if err := yaml.Unmarshal([]byte(res.Stdout), &out); err != nil {
+		return fmt.Errorf("stdout is not valid YAML (%v), got:\n%s", err, tail(res.Stdout))
+	}
+	if out.Kind != "PodList" || len(out.Items) != 1 || out.Items[0].Metadata.Name != "eta" {
+		return fmt.Errorf("expected top-level kind: PodList and one item with metadata.name eta — the API's field names, not Go's:\n%s", tail(res.Stdout))
 	}
 	return nil
 }
@@ -449,7 +481,8 @@ func stageAPIResources(ctx context.Context, env *kube.Env, bin string) error {
 	// A resource from the core group, one from a named group, and a shortname:
 	// enough to show discovery walked more than one groupVersion.
 	for _, want := range []string{"pods", "configmaps", "deployments", "po"} {
-		if !strings.Contains(res.Stdout, want) {
+		// Whole words: "po" is also a prefix of "pods".
+		if !regexp.MustCompile(`\b` + want + `\b`).MatchString(res.Stdout) {
 			return fmt.Errorf("expected %q in the output — discovery should cover every served group, got:\n%s", want, tail(res.Stdout))
 		}
 	}
@@ -541,6 +574,11 @@ func stageOutputWide(ctx context.Context, env *kube.Env, bin string) error {
 	joined := strings.Join(header, " ")
 	if !strings.Contains(joined, "NODE") {
 		return fmt.Errorf("expected a NODE column with -o wide, got %q", lines[0])
+	}
+	// An unscheduled pod's cells are <none>, never absent, so every row has a
+	// cell per header.
+	if row := wsRun.Split(strings.TrimSpace(lines[1]), -1); len(row) != len(header) {
+		return fmt.Errorf("the header has %d columns but the row has %d:\n%s\n%s", len(header), len(row), lines[0], lines[1])
 	}
 	return nil
 }
@@ -694,7 +732,11 @@ func stageDelete(ctx context.Context, env *kube.Env, bin string) error {
 	if res.ExitCode != 0 {
 		return fmt.Errorf("expected exit 0, got %d\nstderr:\n%s", res.ExitCode, tail(res.Stderr))
 	}
-	if err := kube.WaitFor(ctx, "the pod to go away", func(ctx context.Context) (bool, error) {
+	// The stage's ctx carries no deadline; bound the wait so a program that
+	// never deletes fails rather than hangs the grader.
+	waitCtx, cancel := context.WithTimeout(ctx, StageTimeout)
+	defer cancel()
+	if err := kube.WaitFor(waitCtx, "the pod to go away", func(ctx context.Context) (bool, error) {
 		return env.Gone(ctx, "tau")
 	}); err != nil {
 		return fmt.Errorf("the command exited 0 but the pod is still there: %w", err)
@@ -935,9 +977,19 @@ func stageScale(ctx context.Context, env *kube.Env, bin string) error {
 		return err
 	}
 	if dep.Spec.Replicas == nil || *dep.Spec.Replicas != 3 {
-		return fmt.Errorf("expected spec.replicas 3, got %v", dep.Spec.Replicas)
+		got := "unset"
+		if dep.Spec.Replicas != nil {
+			got = fmt.Sprint(*dep.Spec.Replicas)
+		}
+		return fmt.Errorf("expected spec.replicas 3, got %s", got)
 	}
-	return nil
+	// The server records the endpoint each write came through.
+	for _, mf := range dep.ManagedFields {
+		if mf.Subresource == "scale" {
+			return nil
+		}
+	}
+	return fmt.Errorf("replicas changed, but not through /scale — managedFields shows no write to the scale subresource: %v", managers(dep.ManagedFields))
 }
 
 // stageDescribe — the block layout, not a table.
