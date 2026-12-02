@@ -24,10 +24,12 @@ policy and timeouts, reinvocation, certificate rotation, never gating your own
 namespace, evictions, deletes and exec, namespace teardown, and a
 ValidatingAdmissionPolicy that needs no webhook at all.
 
-The full ladder — fifteen courses and 319 stages, from safe-apply and the
+The full ladder, from safe-apply and the
 scheduler through the apiserver, the node plane (runtime, kubelet, CNI,
 kube-proxy) and the ecosystem (Helm, kustomize, CSI, HPA, kubeadm) — is in
-[CURRICULUM.md](CURRICULUM.md), with a stage list for each.
+[CURRICULUM.md](CURRICULUM.md), with a stage list for each. Which courses are ready
+and how many stages are verified is on the
+[site catalog](https://byok8s.madhan.app/catalog/).
 
 ## Getting started
 
