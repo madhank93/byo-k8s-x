@@ -81,9 +81,9 @@ lists the concepts it teaches, and the catalog search matches them.
 ## Reference solutions
 
 Every stage ships a verified snapshot under
-`courses/kubectl/reference/stages/NN-slug/main.go`. Each one passed stages
+`courses/<course>/reference/stages/NN-slug/main.go`. Each one passed stages
 1..N cumulatively against a live cluster in CI before it was committed, and CI
-re-verifies all 30 on every push.
+re-verifies every snapshot on every push.
 
 Browse them — with a per-stage diff showing only what that stage added — in the
 [Catalog](/catalog/).
